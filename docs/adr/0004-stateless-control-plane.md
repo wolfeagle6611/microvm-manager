@@ -6,7 +6,7 @@
 
 - 每个操作必须写成幂等步骤，带 `(machine_id, epoch, version)`，重复执行被 CAS 拒绝。
 - 请求路径是同步快路径（CAS 抢 Lease → 选 Worker → 调 node agent → 写 Route），卡住的部分由 sweeper 续跑。
-- 进度推进靠 `LISTEN/NOTIFY`，不靠轮询，否则激活延迟预算被吃掉。
+- 进度推进靠 sweeper 的固定间隔扫描，不靠 `LISTEN/NOTIFY`。sweeper 不在请求路径上，它晚 5 秒不影响任何人；而通知会在刚创建的 Machine 上触发、然后被 stall 窗口过滤掉，净效果为零。
 - 不需要 leader epoch，也不需要任何跨系统 fencing。
 
 ## 为什么不需要 fencing

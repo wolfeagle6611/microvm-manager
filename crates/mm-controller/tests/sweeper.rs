@@ -255,3 +255,27 @@ async fn sweep_does_not_abort_on_one_failure() {
     assert_eq!(report.failed, 1, "{report:?}");
     assert!(fixture.state_of().await.is_none(), "失败的 Machine 必须落终态");
 }
+
+#[tokio::test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+async fn run_sweeper_recovers_a_stuck_machine_without_being_asked() {
+    let fixture = Fixture::new().await;
+    fixture.crashed_after_grant().await;
+
+    // 间隔 20ms，stall 窗口 0，跑 400ms 后停。人手不介入。
+    let report = fixture
+        .lifecycle
+        .run_sweeper(
+            std::time::Duration::from_millis(20),
+            0,
+            10,
+            &|| NOW_MS,
+            tokio::time::sleep(std::time::Duration::from_millis(400)),
+        )
+        .await
+        .expect("sweeper must keep running");
+
+    assert!(report.rounds >= 2, "应该扫过好几轮：{report:?}");
+    assert_eq!(report.advanced, 1, "只该续跑一次，之后的轮次扫不到它");
+    assert_eq!(fixture.state_of().await, Some(MachineState::Ready));
+}

@@ -205,7 +205,7 @@ Node 升级先 drain 再换二进制。滚动窗口内新旧混跑只影响新�
 1. **状态机全部落库。** 每次迁移是一行 `UPDATE ... WHERE version = $v`。
 2. **每一步幂等。** `GrantLease`、`BindWorkspace`、`WriteRoute` 都带 `(machine_id, epoch, version)`。重复执行要么无操作，要么被 CAS 拒绝。
 3. **单例任务用 Postgres advisory lock。** 池水位调和、Node 失联判定用 `pg_try_advisory_lock`。持锁副本崩溃时锁随连接释放。
-4. **进度靠事件，不靠轮询。** `LISTEN/NOTIFY` 唤醒 sweeper，避免 500ms 预算被轮询间隔吃掉。
+4. **进度靠定时修复，不靠轮询等结果。** sweeper 按固定间隔扫描（默认 5 秒）。它不在请求路径上，因此不需要 `LISTEN/NOTIFY`；请求延迟由同步快路径负责。
 
 **为什么这里不需要 fencing：** fencing 只在锁与数据位于不同系统时才必要。Redis 锁 + Postgres 数据跨两个系统，锁失效时数据照样可写。advisory lock 与数据在同一事务边界内，锁随连接消失，不存在“锁过期但仍可写”的窗口。
 
@@ -214,7 +214,7 @@ Node 升级先 drain 再换二进制。滚动窗口内新旧混跑只影响新�
 ```
 请求进来的副本：CAS 抢 Lease → 选 Worker → 调 node-agent → 等 READY → 写 Route
                 成功即返回；抢不到返回 409；中途崩溃不影响正确性
-sweeper：       扫所有「超过阈值未推进」的状态机，续跑到终态
+sweeper：       每 5 秒扫一次「超过阈值未推进」的状态机，续跑到终态
 ```
 
 代价要说清：每个操作必须写成“幂等步骤 + 任意副本可续跑”。这比“单进程从头做到尾”多一层设计。

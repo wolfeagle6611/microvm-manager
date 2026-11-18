@@ -41,6 +41,16 @@ pub struct SweepReport {
     pub suspended: usize,
     pub failed: usize,
     pub skipped: usize,
+    pub rounds: usize,
+}
+
+impl SweepReport {
+    fn absorb(&mut self, other: Self) {
+        self.advanced += other.advanced;
+        self.suspended += other.suspended;
+        self.failed += other.failed;
+        self.skipped += other.skipped;
+    }
 }
 
 pub struct Lifecycle {
@@ -180,6 +190,34 @@ impl Lifecycle {
             }
         }
         Ok(report)
+    }
+
+    /// 常驻扫掠。每 `interval` 扫一轮，直到 `stop` 完成。
+    ///
+    /// 刻意不用 `LISTEN/NOTIFY`：sweeper 不在请求路径上，晚几秒无人受影响；
+    /// 而通知会在刚创建的 Machine 上触发，随即被 stall 窗口过滤掉，净效果为零。
+    pub async fn run_sweeper(
+        &self,
+        interval: std::time::Duration,
+        stall_after_ms: u64,
+        limit: i64,
+        clock: &(dyn Fn() -> u64 + Sync),
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<SweepReport, LifecycleError> {
+        let mut stop = std::pin::pin!(stop);
+        let mut ticker = tokio::time::interval(interval);
+        let mut total = SweepReport::default();
+
+        loop {
+            tokio::select! {
+                _ = &mut stop => return Ok(total),
+                _ = ticker.tick() => {
+                    let report = self.sweep(clock(), stall_after_ms, limit).await?;
+                    total.absorb(report);
+                    total.rounds += 1;
+                }
+            }
+        }
     }
 
     /// 抢占 Lease 并建一台 Pending Machine。`None` 表示别人先动手了。

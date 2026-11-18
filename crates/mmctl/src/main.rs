@@ -49,6 +49,11 @@ enum Command {
         stall_ms: u64,
         #[arg(long, default_value_t = 50)]
         limit: i64,
+        /// 常驻扫掠，直到 Ctrl-C。
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, default_value_t = 5_000)]
+        interval_ms: u64,
     },
     /// 查看 Workspace 与当前 Machine。
     Status { workspace: String },
@@ -86,7 +91,18 @@ async fn main() -> Result<()> {
         } => create_workspace(&config, &id, &tenant, vcpu, mem_mib, &class).await,
         Command::Run { workspace } => run(&config, &workspace).await,
         Command::Suspend { workspace } => suspend(&config, &workspace).await,
-        Command::Sweep { stall_ms, limit } => sweep(&config, stall_ms, limit).await,
+        Command::Sweep {
+            stall_ms,
+            limit,
+            watch,
+            interval_ms,
+        } => {
+            if watch {
+                watch_sweeper(&config, stall_ms, limit, interval_ms).await
+            } else {
+                sweep(&config, stall_ms, limit).await
+            }
+        }
         Command::Status { workspace } => status(&config, &workspace).await,
     }
 }
@@ -139,6 +155,30 @@ async fn sweep(config: &Config, stall_ms: u64, limit: i64) -> Result<()> {
     println!("suspended={}", report.suspended);
     println!("failed={}", report.failed);
     println!("skipped={}", report.skipped);
+    Ok(())
+}
+
+async fn watch_sweeper(config: &Config, stall_ms: u64, limit: i64, interval_ms: u64) -> Result<()> {
+    let lifecycle = open_lifecycle(config).await?;
+    let stop = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            // 没有终端时不要立刻退出，交给外部信号。
+            std::future::pending::<()>().await;
+        }
+    };
+    println!("sweeper=running");
+    println!("interval_ms={interval_ms}");
+    println!("stall_ms={stall_ms}");
+    let report = lifecycle
+        .run_sweeper(
+            std::time::Duration::from_millis(interval_ms),
+            stall_ms,
+            limit,
+            &now_ms,
+            stop,
+        )
+        .await?;
+    println!("rounds={}", report.rounds);
     Ok(())
 }
 
