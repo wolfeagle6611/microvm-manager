@@ -4,6 +4,8 @@
 //! MM_TEST_DATABASE_URL=postgres://localhost/mm_test cargo test -p mm-store -- --ignored
 //! ```
 
+const NOW: u64 = 1_700_000_000_000;
+
 use mm_core::{
     Epoch, MachineEvent, MachineId, MachineState, NodeId, SandboxClass, Spec, TenantId, WorkerId,
     WorkspaceId,
@@ -84,7 +86,7 @@ async fn grant_lease_bumps_epoch_and_creates_pending_machine() {
     assert_eq!(store.epoch_of(&ws).await.expect("epoch").get(), 2);
 
     let t = store
-        .apply_transition(&m, 1, MachineEvent::Begin)
+        .apply_transition(&m, 1, MachineEvent::Begin, NOW)
         .await
         .expect("begin");
     assert_eq!(t, mm_store::Transition { state: MachineState::Starting, version: 2 });
@@ -183,11 +185,11 @@ async fn stale_version_transition_is_rejected() {
         .expect("grant");
 
     store
-        .apply_transition(&m, 1, MachineEvent::Begin)
+        .apply_transition(&m, 1, MachineEvent::Begin, NOW)
         .await
         .expect("first wins");
 
-    let stale = store.apply_transition(&m, 1, MachineEvent::Begin).await;
+    let stale = store.apply_transition(&m, 1, MachineEvent::Begin, NOW).await;
     assert!(
         matches!(stale, Err(StoreError::VersionConflict { actual: 2, expected: 1, .. })),
         "stale write must be rejected: {stale:?}"
@@ -217,13 +219,13 @@ async fn illegal_transition_is_rejected_by_domain_rule() {
 
     // Pending 不能直接 Ready。
     let err = store
-        .apply_transition(&m, 1, MachineEvent::Ready)
+        .apply_transition(&m, 1, MachineEvent::Ready, NOW)
         .await
         .expect_err("must reject");
     assert!(matches!(err, StoreError::IllegalTransition(_)));
     // 版本没被吃掉，后续合法迁移仍可执行。
     store
-        .apply_transition(&m, 1, MachineEvent::Begin)
+        .apply_transition(&m, 1, MachineEvent::Begin, NOW)
         .await
         .expect("version still valid");
 }

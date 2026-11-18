@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package mm.v1;
+
+import "mm/v1/common.proto";
+
+// 数据面。由 mm-proxy 承接，经 broker 的 vsock 转发到 computerd。
+// 控制器不参与本服务（docs/design/overview.md §2、ADR-0007）。
+
+service ExecService {
+  // 流式执行。单消费者：要么读完流，要么不读。
+  rpc Exec(ExecRequest) returns (stream ExecFrame);
+
+  // 查终态。不提供事件流续传。
+  rpc GetExec(GetExecRequest) returns (GetExecResponse);
+
+  // 发信号。执行已结束或已换代时返回 EEXEC_LOST。
+  rpc KillExec(KillExecRequest) returns (KillExecResponse);
+}
+
+message ExecRequest {
+  string workspace_id = 1;
+  string cmd = 2;             // /bin/sh -c
+  string cwd = 3;             // 绝对路径；空串表示 Workspace 根
+  uint32 timeout_ms = 4;      // 0 表示服务端默认 30 秒；上限 10 分钟
+  string idem_key = 5;        // 可选。24 小时内同键返回同一结果，不重跑
+  bool allow_concurrent = 6;  // false 时同 Workspace 第二条返回 EEXEC_BUSY
+}
+
+message ExecFrame {
+  uint64 seq = 1; // 从 1 开始，单调递增，不跳号
+  oneof body {
+    Started started = 2;
+    Stdout stdout = 3;
+    Stderr stderr = 4;
+    Exit exit = 5;
+  }
+}
+
+// 首帧。回显执行身份，让调用方立刻拿到 (machine_id, epoch)。
+message Started {
+  string exec_id = 1;    // "<machine_id>:<epoch>:<seq>"
+  string machine_id = 2;
+  int64 epoch = 3;
+}
+
+message Stdout {
+  bytes data = 1; // 原字节，不转码
+}
+
+message Stderr {
+  bytes data = 1; // 原字节，不转码
+}
+
+// 末帧。之后流关闭。
+message Exit {
+  int32 exit_code = 1; // 被信号杀死时为 -1
+  Status status = 2;
+  StreamResult stdout = 3;
+  StreamResult stderr = 4;
+}
+
+message GetExecRequest {
+  string exec_id = 1;
+}
+
+message GetExecResponse {
+  string exec_id = 1;
+  string machine_id = 2;
+  int64 epoch = 3;
+  Status status = 4;
+  int32 exit_code = 5; // 仅在 status 为 STATUS_COMPLETED 或 STATUS_FAILED 时有意义
+  StreamResult stdout = 6;
+  StreamResult stderr = 7;
+  int64 started_at_unix_ms = 8;
+  int64 finished_at_unix_ms = 9; // 0 表示仍在运行
+}
+
+message KillExecRequest {
+  string exec_id = 1;
+  int32 signal = 2; // 默认 SIGTERM；平台在宽限后补 SIGKILL
+}
+
+message KillExecResponse {
+  bool delivered = 1; // false 表示没有活进程，终态未变
+}

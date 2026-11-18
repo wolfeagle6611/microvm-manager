@@ -114,10 +114,10 @@ async fn suspend_is_idempotent() {
         .await
         .expect("run");
 
-    fixture.lifecycle.suspend(&fixture.workspace).await.expect("first");
+    fixture.lifecycle.suspend(&fixture.workspace, NOW_MS).await.expect("first");
     fixture
         .lifecycle
-        .suspend(&fixture.workspace)
+        .suspend(&fixture.workspace, NOW_MS)
         .await
         .expect("second");
 
@@ -146,7 +146,7 @@ async fn resume_after_suspend_uses_a_new_epoch_and_machine() {
         .expect("query")
         .expect("active")
         .machine_id;
-    fixture.lifecycle.suspend(&fixture.workspace).await.expect("suspend");
+    fixture.lifecycle.suspend(&fixture.workspace, NOW_MS).await.expect("suspend");
 
     fixture
         .lifecycle
@@ -202,7 +202,7 @@ async fn start_failure_releases_the_active_slot() {
 
 #[tokio::test]
 #[ignore = "needs MM_TEST_DATABASE_URL"]
-async fn concurrent_ensure_running_starts_exactly_one_machine() {
+async fn concurrent_ensure_running_creates_one_machine() {
     let fixture = Fixture::new().await;
 
     let (a, b) = tokio::join!(
@@ -210,11 +210,10 @@ async fn concurrent_ensure_running_starts_exactly_one_machine() {
         fixture.lifecycle.ensure_running(&fixture.workspace, NOW_MS),
     );
 
-    assert_eq!(
-        [&a, &b].iter().filter(|r| r.is_ok()).count(),
-        1,
-        "只有一个副本能赢：{a:?} {b:?}"
-    );
-    assert_eq!(fixture.driver.start_count(), 1);
-    assert_eq!(fixture.epoch().await, 2);
+    // 两个调用都是幂等的：谁都可以拿到地址，但只能有一台 Machine。
+    let a = a.expect("first caller");
+    let b = b.expect("second caller");
+    assert_eq!(a, b);
+    assert_eq!(fixture.driver.start_count(), 1, "只能起一台");
+    assert_eq!(fixture.epoch().await, 2, "只能消耗一个 Epoch");
 }

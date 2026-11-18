@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package mm.v1;
+
+// 公网与控制面共用的类型。
+// 规则：字段号一经发布不再复用；删除字段用 reserved。详见 crates/mm-proto/README.md。
+
+// 一条输出流的统计。尾窗就是 tail，最多 64 KiB 或 2000 行。
+message StreamResult {
+  uint64 bytes = 1;         // 该流写入全文的总字节数
+  uint64 lines = 2;         // 该流写入全文的总行数
+  bool truncated = 3;       // 达到单流上限（512 MiB）时为 true
+  bytes tail = 4;           // 最后 64 KiB 或 2000 行，先到者生效
+  string full_log_path = 5; // /.mm/output/<exec_id>.stdout.log 或 .stderr.log
+}
+
+// 执行的最终状态。非零退出码不是错误，它伴随 STATUS_FAILED。
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_COMPLETED = 1;
+  STATUS_FAILED = 2;
+  STATUS_CANCELLED = 3; // 断连或 KillExec 导致终止
+}

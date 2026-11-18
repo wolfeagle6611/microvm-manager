@@ -1,6 +1,7 @@
 //! 生命周期用例：把 Workspace 变成可访问的 Machine，或把它收回。
 //!
-//! 每个操作都是"幂等步骤 + 任意副本可重跑"。重复调用要么返回同一结果，要么被 CAS 拒绝。
+//! 只有一条通往 Ready 的路径（`advance_to_ready`），`ensure_running` 与 `sweep` 都走它。
+//! 每个步骤都是幂等的，因此任何副本都能在任何时刻接手半途的 Machine。
 //!
 //! 阶段一没有 WarmPool：Machine 直接起在 `node_id` 上，`worker_id` 记为该 Machine 自己。
 
@@ -8,25 +9,38 @@ use std::sync::Arc;
 
 use mm_core::{Epoch, MachineEvent, MachineId, MachineState, NodeId, WorkerId, WorkspaceId};
 use mm_sandbox::{MachineEndpoint, SandboxDriver, SandboxError, StartRequest};
-use mm_store::{NewMachine, Store, StoreError};
+use mm_store::{ActiveMachine, NewMachine, Store, StoreError, WorkspaceSnapshot};
+
+/// 一次 `ensure_running` 最多重试几轮。每次冲突都意味着别人先推了一步，重读即可。
+/// 通往 Ready 有三步，因此至少要能容忍三次连续的冲突。
+const MAX_ATTEMPTS: usize = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LifecycleError {
-    #[error("workspace {workspace} already has a machine in state {state}")]
-    InProgress {
+    #[error("workspace {workspace} is busy in state {state}")]
+    Busy {
         workspace: String,
         state: MachineState,
     },
     #[error("epoch space for workspace {workspace} is exhausted")]
     EpochExhausted { workspace: String },
-    #[error("internal error: {0}")]
-    Internal(String),
     #[error("workspace {workspace} has no endpoint")]
     NoEndpoint { workspace: String },
+    #[error("internal error: {0}")]
+    Internal(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
+}
+
+/// sweeper 一轮的结果。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SweepReport {
+    pub advanced: usize,
+    pub suspended: usize,
+    pub failed: usize,
+    pub skipped: usize,
 }
 
 pub struct Lifecycle {
@@ -56,22 +70,124 @@ impl Lifecycle {
 
     /// 保证 Workspace 有一台 Ready 的 Machine，并返回它的地址。
     ///
-    /// 已有 Ready 的 Machine 时直接返回，不重复起机。
+    /// 幂等：已有 Ready 的 Machine 直接返回；半途的 Machine 被继续推进。
+    /// 并发调用可能都返回同一个地址，这是刻意的——单写者由 Lease 管，不由本函数管。
     pub async fn ensure_running(
         &self,
         workspace_id: &WorkspaceId,
         now_ms: u64,
     ) -> Result<MachineEndpoint, LifecycleError> {
-        if let Some(active) = self.store.active_machine(workspace_id).await? {
-            return match (active.state, active.addr) {
-                (MachineState::Ready, Some(addr)) => Ok(MachineEndpoint { addr }),
-                (state, _) => Err(LifecycleError::InProgress {
-                    workspace: workspace_id.to_string(),
-                    state,
-                }),
-            };
+        let mut last_state = MachineState::Pending;
+        for _ in 0..MAX_ATTEMPTS {
+            match self.store.active_machine(workspace_id).await? {
+                Some(active) if active.state == MachineState::Ready && active.addr.is_some() => {
+                    return Ok(MachineEndpoint {
+                        addr: active.addr.expect("checked above"),
+                    });
+                }
+                Some(active) => {
+                    last_state = active.state;
+                    match self.advance_to_ready(workspace_id, now_ms).await {
+                        Ok(endpoint) => return Ok(endpoint),
+                        Err(LifecycleError::Store(StoreError::VersionConflict { .. })) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                None => {
+                    if self.acquire(workspace_id, now_ms).await?.is_some() {
+                        continue;
+                    }
+                }
+            }
         }
+        Err(LifecycleError::Busy {
+            workspace: workspace_id.to_string(),
+            state: last_state,
+        })
+    }
 
+    /// 收回 Machine。没有活着的 Machine 时直接成功。
+    pub async fn suspend(
+        &self,
+        workspace_id: &WorkspaceId,
+        now_ms: u64,
+    ) -> Result<(), LifecycleError> {
+        let Some(active) = self.store.active_machine(workspace_id).await? else {
+            return Ok(());
+        };
+
+        match active.state {
+            MachineState::Draining => self.finish_suspend(&active, now_ms).await,
+            MachineState::Ready | MachineState::Mounted => {
+                let version = self
+                    .transition(
+                        &active.machine_id,
+                        active.version,
+                        MachineEvent::Drain,
+                        now_ms,
+                    )
+                    .await?;
+                self.finish_suspend(&ActiveMachine { version, ..active }, now_ms)
+                    .await
+            }
+            // 半启动的 Machine 也必须有出路，否则永远占着活跃槽位。
+            MachineState::Pending | MachineState::Starting => {
+                self.transition(&active.machine_id, active.version, MachineEvent::Fail, now_ms)
+                    .await?;
+                self.driver.stop(&active.machine_id).await?;
+                Ok(())
+            }
+            MachineState::Stopped | MachineState::Failed => Ok(()),
+        }
+    }
+
+    /// 续跑停滞的 Machine。可被任意副本调用。
+    pub async fn sweep(
+        &self,
+        now_ms: u64,
+        stall_after_ms: u64,
+        limit: i64,
+    ) -> Result<SweepReport, LifecycleError> {
+        let stalled = self
+            .store
+            .stalled_machines(&self.node_id, now_ms.saturating_sub(stall_after_ms), limit)
+            .await?;
+
+        let mut report = SweepReport::default();
+        for machine in stalled {
+            let outcome = match machine.state {
+                MachineState::Ready if machine.lease_expires_at_ms <= now_ms => {
+                    self.suspend(&machine.workspace_id, now_ms).await
+                }
+                MachineState::Draining => self.suspend(&machine.workspace_id, now_ms).await,
+                MachineState::Ready => {
+                    report.skipped += 1;
+                    continue;
+                }
+                _ => self.advance_to_ready(&machine.workspace_id, now_ms).await.map(|_| ()),
+            };
+
+            match outcome {
+                Ok(()) => {
+                    if machine.state == MachineState::Ready || machine.state == MachineState::Draining
+                    {
+                        report.suspended += 1;
+                    } else {
+                        report.advanced += 1;
+                    }
+                }
+                Err(_) => report.failed += 1,
+            }
+        }
+        Ok(report)
+    }
+
+    /// 抢占 Lease 并建一台 Pending Machine。`None` 表示别人先动手了。
+    async fn acquire(
+        &self,
+        workspace_id: &WorkspaceId,
+        now_ms: u64,
+    ) -> Result<Option<()>, LifecycleError> {
         let snapshot = self.store.workspace(workspace_id).await?;
         let next_epoch = snapshot
             .epoch
@@ -79,12 +195,9 @@ impl Lifecycle {
             .ok_or_else(|| LifecycleError::EpochExhausted {
                 workspace: workspace_id.to_string(),
             })?;
+        let (machine_id, worker_id) = self.identifiers(workspace_id, next_epoch)?;
 
-        // 由 (workspace, 下一个 Epoch) 推导 Machine ID：同一时刻的两个副本推导出同一个 ID，
-        // 因此重复建机在数据库主键上就被挡住。
-        let (machine_id, worker_id) = self.machine_id(workspace_id, next_epoch)?;
-
-        let epoch = match self
+        match self
             .store
             .grant_lease(
                 workspace_id,
@@ -98,28 +211,81 @@ impl Lifecycle {
             )
             .await
         {
-            Ok(epoch) => epoch,
-            Err(StoreError::EpochConflict { .. }) => {
-                return Err(LifecycleError::InProgress {
-                    workspace: workspace_id.to_string(),
-                    state: MachineState::Pending,
-                })
+            Ok(_) => Ok(Some(())),
+            Err(StoreError::EpochConflict { .. }) => Ok(None),
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// 唯一的"到达 Ready"路径。可从 Pending、Starting、Mounted 任一状态续跑。
+    async fn advance_to_ready(
+        &self,
+        workspace_id: &WorkspaceId,
+        now_ms: u64,
+    ) -> Result<MachineEndpoint, LifecycleError> {
+        let snapshot = self.store.workspace(workspace_id).await?;
+        let mut active = self
+            .store
+            .active_machine(workspace_id)
+            .await?
+            .ok_or_else(|| LifecycleError::NoEndpoint {
+                workspace: workspace_id.to_string(),
+            })?;
+
+        let endpoint = match active.state {
+            MachineState::Pending => {
+                let version = self
+                    .transition(&active.machine_id, active.version, MachineEvent::Begin, now_ms)
+                    .await?;
+                active.version = version;
+                active.state = MachineState::Starting;
+                self.start(&active, &snapshot, now_ms).await?
             }
-            Err(other) => return Err(other.into()),
+            MachineState::Starting | MachineState::Mounted => {
+                self.start(&active, &snapshot, now_ms).await?
+            }
+            MachineState::Ready => {
+                return active.addr.map(|addr| MachineEndpoint { addr }).ok_or_else(|| {
+                    LifecycleError::NoEndpoint {
+                        workspace: workspace_id.to_string(),
+                    }
+                });
+            }
+            MachineState::Draining | MachineState::Stopped | MachineState::Failed => {
+                return Err(LifecycleError::Busy {
+                    workspace: workspace_id.to_string(),
+                    state: active.state,
+                });
+            }
         };
 
-        let mut version = self
-            .store
-            .apply_transition(&machine_id, 1, MachineEvent::Begin)
-            .await?
-            .version;
+        if active.state == MachineState::Starting {
+            active.version = self
+                .transition(&active.machine_id, active.version, MachineEvent::Mounted, now_ms)
+                .await?;
+        }
+        self.transition(&active.machine_id, active.version, MachineEvent::Ready, now_ms)
+            .await?;
+        Ok(endpoint)
+    }
+
+    /// 起机（幂等）并记录地址。失败时落终态，避免槽位被永久占住。
+    async fn start(
+        &self,
+        active: &ActiveMachine,
+        snapshot: &WorkspaceSnapshot,
+        now_ms: u64,
+    ) -> Result<MachineEndpoint, LifecycleError> {
+        if let Some(addr) = active.addr {
+            return Ok(MachineEndpoint { addr });
+        }
 
         let endpoint = match self
             .driver
             .start(StartRequest {
-                machine_id: machine_id.clone(),
-                workspace_id: workspace_id.clone(),
-                epoch,
+                machine_id: active.machine_id.clone(),
+                workspace_id: active.workspace_id.clone(),
+                epoch: active.epoch,
                 spec: snapshot.spec,
                 sandbox_class: snapshot.sandbox_class,
                 broker_endpoint: self.broker_endpoint.clone(),
@@ -128,63 +294,51 @@ impl Lifecycle {
         {
             Ok(endpoint) => endpoint,
             Err(error) => {
-                // 起机失败也必须落终态，否则活跃槽位被永久占住。
                 let _ = self
-                    .store
-                    .apply_transition(&machine_id, version, MachineEvent::Fail)
+                    .transition(&active.machine_id, active.version, MachineEvent::Fail, now_ms)
                     .await;
+                let _ = self.driver.stop(&active.machine_id).await;
                 return Err(error.into());
             }
         };
 
-        self.store.record_endpoint(&machine_id, endpoint.addr).await?;
-        version = self
-            .store
-            .apply_transition(&machine_id, version, MachineEvent::Mounted)
-            .await?
-            .version;
         self.store
-            .apply_transition(&machine_id, version, MachineEvent::Ready)
+            .record_endpoint(&active.machine_id, endpoint.addr, now_ms)
             .await?;
-
         Ok(endpoint)
     }
 
-    /// 收回 Machine。没有活着的 Machine 时直接成功。
-    pub async fn suspend(&self, workspace_id: &WorkspaceId) -> Result<(), LifecycleError> {
-        let Some(active) = self.store.active_machine(workspace_id).await? else {
-            return Ok(());
-        };
-
-        let mut version = active.version;
-        match active.state {
-            MachineState::Ready => {
-                version = self
-                    .store
-                    .apply_transition(&active.machine_id, version, MachineEvent::Drain)
-                    .await?
-                    .version;
-            }
-            MachineState::Draining => {}
-            // 半启动的 Machine 也必须有出路，否则永远占着活跃槽位。
-            MachineState::Pending | MachineState::Starting | MachineState::Mounted => {
-                self.store
-                    .apply_transition(&active.machine_id, version, MachineEvent::Fail)
-                    .await?;
-                self.driver.stop(&active.machine_id).await?;
-                return Ok(());
-            }
-            MachineState::Stopped | MachineState::Failed => return Ok(()),
-        }
-
+    async fn finish_suspend(
+        &self,
+        active: &ActiveMachine,
+        now_ms: u64,
+    ) -> Result<(), LifecycleError> {
         self.driver.stop(&active.machine_id).await?;
-        self.store
-            .apply_transition(&active.machine_id, version, MachineEvent::Stopped)
-            .await?;
+        self.transition(
+            &active.machine_id,
+            active.version,
+            MachineEvent::Stopped,
+            now_ms,
+        )
+        .await?;
         Ok(())
     }
 
-    fn machine_id(
+    async fn transition(
+        &self,
+        machine_id: &MachineId,
+        version: u64,
+        event: MachineEvent,
+        now_ms: u64,
+    ) -> Result<u64, LifecycleError> {
+        Ok(self
+            .store
+            .apply_transition(machine_id, version, event, now_ms)
+            .await?
+            .version)
+    }
+
+    fn identifiers(
         &self,
         workspace_id: &WorkspaceId,
         epoch: Epoch,
@@ -192,8 +346,8 @@ impl Lifecycle {
         let machine_id = MachineId::parse(&format!("{workspace_id}-e{}", epoch.get()))
             .map_err(|e| LifecycleError::Internal(e.to_string()))?;
         // 阶段一没有 WarmPool：Machine 就是自己的 Worker。
-        let worker_id =
-            WorkerId::parse(machine_id.as_str()).map_err(|e| LifecycleError::Internal(e.to_string()))?;
+        let worker_id = WorkerId::parse(machine_id.as_str())
+            .map_err(|e| LifecycleError::Internal(e.to_string()))?;
         Ok((machine_id, worker_id))
     }
 }

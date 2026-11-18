@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package mm.v1;
+
+import "mm/v1/errors.proto";
+
+// 内部面：guest 与 host 之间的握手。
+// 端口表、UDS 路径与版本策略见 docs/design/overview.md §3.6。
+//
+// 文件系统与 exec 的具体 RPC 由 computerd 现有协议承担。本文件只固定
+// 握手，因为版本协商是平台自己的责任。
+
+service InternalService {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+}
+
+message HelloRequest {
+  uint32 protocol_version = 1; // 平台协议版本，随 broker 与镜像一起发布
+  string image_version = 2;    // guest 镜像标识，只用于诊断
+  string machine_id = 3;
+  int64 epoch = 4;
+  string workspace_id = 5;     // guest 自报，仅用于比对，不用于授权
+}
+
+message HelloResponse {
+  bool accepted = 1;
+  uint32 protocol_version = 2; // 服务端版本；accepted=false 时用于定位哪一侧旧
+  MmErrorDetail error = 3;     // EPROTO_MISMATCH 或 EPOCH_STALE
+}

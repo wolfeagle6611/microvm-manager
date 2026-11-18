@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package mm.v1;
+
+// 错误负载。码表是 docs/design/errors.md §2，此处只是线上形状。
+
+message MmErrorDetail {
+  string code = 1;                // errors.md §2 的稳定字符串，例如 "EEXEC_LOST"
+  map<string, string> fields = 2; // 按 code 解释；调用方不按字段是否存在分支
+  uint32 retry_after_ms = 3;      // 只对可重试码生效
+}

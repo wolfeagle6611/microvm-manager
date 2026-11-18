@@ -67,10 +67,23 @@ pub struct WorkspaceSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveMachine {
     pub machine_id: MachineId,
+    pub workspace_id: WorkspaceId,
     pub epoch: Epoch,
     pub state: MachineState,
     pub version: u64,
     pub addr: Option<SocketAddr>,
+}
+
+/// 久未推进的 Machine。sweeper 用它续跑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledMachine {
+    pub machine_id: MachineId,
+    pub workspace_id: WorkspaceId,
+    pub epoch: Epoch,
+    pub state: MachineState,
+    pub version: u64,
+    pub addr: Option<SocketAddr>,
+    pub lease_expires_at_ms: u64,
 }
 
 pub struct Store {
@@ -151,7 +164,7 @@ impl Store {
         workspace_id: &WorkspaceId,
     ) -> Result<Option<ActiveMachine>, StoreError> {
         let row = sqlx::query(
-            "select id, epoch, state, version, addr from machines
+            "select id, workspace_id, epoch, state, version, addr from machines
              where workspace_id = $1 and state not in ('stopped', 'failed')",
         )
         .bind(workspace_id.as_str())
@@ -162,10 +175,13 @@ impl Store {
             return Ok(None);
         };
         let id: String = row.try_get("id")?;
+        let workspace: String = row.try_get("workspace_id")?;
         let raw_state: String = row.try_get("state")?;
         let raw_addr: Option<String> = row.try_get("addr")?;
 
         Ok(Some(ActiveMachine {
+            workspace_id: WorkspaceId::parse(&workspace)
+                .map_err(|e| StoreError::Db(sqlx::Error::Protocol(e.to_string())))?,
             state: MachineState::parse(&raw_state).ok_or_else(|| StoreError::UnknownState {
                 id: id.clone(),
                 raw: raw_state,
@@ -189,10 +205,12 @@ impl Store {
         &self,
         machine_id: &MachineId,
         addr: SocketAddr,
+        now_ms: u64,
     ) -> Result<(), StoreError> {
-        let result = sqlx::query("update machines set addr = $2 where id = $1")
+        let result = sqlx::query("update machines set addr = $2, updated_at_ms = $3 where id = $1")
             .bind(machine_id.as_str())
             .bind(addr.to_string())
+            .bind(now_ms as i64)
             .execute(&self.pool)
             .await?;
         if result.rows_affected() == 0 {
@@ -201,6 +219,65 @@ impl Store {
             });
         }
         Ok(())
+    }
+
+    /// 久未推进且未落终态的 Machine。sweeper 的输入。
+    ///
+    /// 按 `node_id` 过滤：一台节点只能续跑自己名下的 Machine，否则会用错的驱动去起机。
+    pub async fn stalled_machines(
+        &self,
+        node_id: &NodeId,
+        before_ms: u64,
+        limit: i64,
+    ) -> Result<Vec<StalledMachine>, StoreError> {
+        let rows = sqlx::query(
+            "select id, workspace_id, epoch, state, version, addr, lease_expires_at_ms
+             from machines
+             where node_id = $1 and state not in ('stopped', 'failed') and updated_at_ms < $2
+             order by updated_at_ms
+             limit $3",
+        )
+        .bind(node_id.as_str())
+        .bind(before_ms as i64)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                let id: String = row.try_get("id")?;
+                let raw_state: String = row.try_get("state")?;
+                let raw_addr: Option<String> = row.try_get("addr")?;
+                let workspace_id: String = row.try_get("workspace_id")?;
+                Ok(StalledMachine {
+                    state: MachineState::parse(&raw_state).ok_or_else(|| {
+                        StoreError::UnknownState {
+                            id: id.clone(),
+                            raw: raw_state,
+                        }
+                    })?,
+                    addr: match raw_addr {
+                        Some(raw) => Some(raw.parse().map_err(|_| StoreError::BadAddr {
+                            id: id.clone(),
+                            raw,
+                        })?),
+                        None => None,
+                    },
+                    machine_id: MachineId::parse(&id).map_err(|e| {
+                        StoreError::Db(sqlx::Error::Protocol(e.to_string()))
+                    })?,
+                    workspace_id: WorkspaceId::parse(&workspace_id).map_err(|e| {
+                        StoreError::Db(sqlx::Error::Protocol(e.to_string()))
+                    })?,
+                    epoch: epoch_from_i64(row.try_get("epoch")?)?,
+                    version: u64::try_from(row.try_get::<i64, _>("version")?).unwrap_or(0),
+                    lease_expires_at_ms: u64::try_from(
+                        row.try_get::<i64, _>("lease_expires_at_ms")?,
+                    )
+                    .unwrap_or(0),
+                })
+            })
+            .collect()
     }
 
     pub async fn epoch_of(&self, id: &WorkspaceId) -> Result<Epoch, StoreError> {
@@ -278,6 +355,7 @@ impl Store {
         machine_id: &MachineId,
         expected_version: u64,
         event: MachineEvent,
+        now_ms: u64,
     ) -> Result<Transition, StoreError> {
         let mut tx = self.pool.begin().await?;
 
@@ -309,12 +387,16 @@ impl Store {
             event,
         })?;
 
-        sqlx::query("update machines set state = $2, version = version + 1 where id = $1 and version = $3")
-            .bind(machine_id.as_str())
-            .bind(next.as_str())
-            .bind(expected_version as i64)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "update machines set state = $2, version = version + 1, updated_at_ms = $4
+             where id = $1 and version = $3",
+        )
+        .bind(machine_id.as_str())
+        .bind(next.as_str())
+        .bind(expected_version as i64)
+        .bind(now_ms as i64)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok(Transition {

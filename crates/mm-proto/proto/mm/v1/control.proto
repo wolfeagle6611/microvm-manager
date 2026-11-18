@@ -1,0 +1,97 @@
+syntax = "proto3";
+
+package mm.v1;
+
+// 控制面。由 mm-controller 承接（无状态多副本）。
+// 准入、Lease、Epoch 的语义见 docs/design/overview.md §4、§6.3。
+
+service ControlService {
+  rpc CreateWorkspace(CreateWorkspaceRequest) returns (Workspace);
+  rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceResponse);
+  rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
+  rpc Suspend(SuspendRequest) returns (SuspendResponse);
+  rpc Resume(ResumeRequest) returns (ResumeResponse);
+  rpc EnsureRunning(EnsureRunningRequest) returns (EnsureRunningResponse);
+  rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+}
+
+message Workspace {
+  string workspace_id = 1;
+  string tenant_id = 2;
+  string spec = 3;          // vCPU 与内存的档位标识，不是数值
+  string sandbox_class = 4; // 只能是租户白名单内的值；越界返回 ECLASS_NOT_ALLOWED
+  int64 state_epoch = 5;    // 当前 Epoch。每次建 Lease 递增
+  int64 created_at_unix_ms = 6;
+}
+
+message CreateWorkspaceRequest {
+  string tenant_id = 1;
+  string spec = 2;
+  string sandbox_class = 3; // 空串表示平台默认 Class
+}
+
+message DeleteWorkspaceRequest {
+  string workspace_id = 1;
+}
+
+message DeleteWorkspaceResponse {}
+
+message ListWorkspacesRequest {
+  string tenant_id = 1;
+  uint32 page_size = 2;   // 0 表示服务端默认
+  string page_token = 3;
+}
+
+message ListWorkspacesResponse {
+  repeated Workspace workspaces = 1;
+  string next_page_token = 2;
+}
+
+message SuspendRequest {
+  string workspace_id = 1;
+}
+
+// 成功返回表示脏页已全部提交，且 HEAD 已更新。
+// 失败只有两种：ETIMEDOUT（drain 超过 60 秒）与 EIO（对象存储不可达）。
+// 两者都不静默丢数据，见 overview.md §3.2。
+message SuspendResponse {}
+
+message ResumeRequest {
+  string workspace_id = 1;
+}
+
+message ResumeResponse {
+  Route route = 1;
+}
+
+message EnsureRunningRequest {
+  string workspace_id = 1;
+}
+
+message EnsureRunningResponse {
+  Route route = 1;
+}
+
+// Route 是 Workspace 到当前 Machine 的映射。由 controller 维护。
+message Route {
+  string node_id = 1;
+  string machine_id = 2;
+  int64 epoch = 3;
+  string endpoint = 4; // 内网地址，proxy 用它做 mTLS 转发
+}
+
+message GetUsageRequest {
+  string tenant_id = 1;
+  int64 window_start_unix_ms = 2;
+  int64 window_end_unix_ms = 3;
+}
+
+message UsageItem {
+  string workspace_id = 1;
+  uint64 machine_seconds = 2;
+  uint64 exec_count = 3;
+}
+
+message GetUsageResponse {
+  repeated UsageItem items = 1;
+}

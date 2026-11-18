@@ -82,6 +82,12 @@ pub struct TransitionError {
     pub event: MachineEvent,
 }
 
+impl fmt::Display for MachineState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl fmt::Display for TransitionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "no transition {:?} -> {:?}", self.from, self.event)
