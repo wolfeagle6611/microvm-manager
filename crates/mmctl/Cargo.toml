@@ -1,0 +1,21 @@
+[package]
+name = "mmctl"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mmctl"
+path = "src/main.rs"
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-controller = { path = "../mm-controller" }
+mm-sandbox = { path = "../mm-sandbox" }
+mm-store = { path = "../mm-store" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
