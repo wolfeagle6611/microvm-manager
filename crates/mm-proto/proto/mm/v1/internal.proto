@@ -5,7 +5,7 @@ package mm.v1;
 import "mm/v1/errors.proto";
 
 // 内部面：guest 与 host 之间的握手。
-// 端口表、UDS 路径与版本策略见 docs/design/overview.md §3.6。
+// 端口号、UDS 路径与版本策略需在真 VM 上实测后确定，见 docs/design/overview.md §11 风险清单。
 //
 // 文件系统与 exec 的具体 RPC 由 computerd 现有协议承担。本文件只固定
 // 握手，因为版本协商是平台自己的责任。

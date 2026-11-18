@@ -5,7 +5,7 @@ package mm.v1;
 import "mm/v1/common.proto";
 
 // 数据面。由 mm-proxy 承接，经 broker 的 vsock 转发到 computerd。
-// 控制器不参与本服务（docs/design/overview.md §2、ADR-0007）。
+// 控制器不参与本服务（docs/design/overview.md §2、docs/adr/0004-stateless-control-plane.md）。
 
 service ExecService {
   // 流式执行。单消费者：要么读完流，要么不读。
