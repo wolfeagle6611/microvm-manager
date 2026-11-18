@@ -45,6 +45,19 @@ pub enum LifecycleError {
     Sandbox(#[from] NodeError),
 }
 
+/// 节点存活判定一轮的结果。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NodeReport {
+    /// 心跳迟到、刚进宽限窗口的 Node。
+    pub suspected: usize,
+    /// 宽限期已过、被判定死亡的 Node。
+    pub declared_dead: usize,
+    /// 因节点死亡而被递增 Epoch 的 Workspace。
+    pub workspaces_fenced: usize,
+    /// 因节点死亡而被落终态的 Machine。
+    pub machines_failed: usize,
+}
+
 /// sweeper 一轮的结果。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SweepReport {
@@ -227,6 +240,95 @@ impl Lifecycle {
                 Err(_) => report.failed += 1,
             }
         }
+        Ok(report)
+    }
+
+    /// 注册 Node。幂等。
+    pub async fn register_node(
+        &self,
+        node_id: &NodeId,
+        addr: &str,
+        cpu_total: u32,
+        mem_mib_total: u32,
+        now_ms: u64,
+    ) -> Result<mm_core::NodeState, LifecycleError> {
+        Ok(self
+            .store
+            .register_node(node_id, addr, cpu_total, mem_mib_total, now_ms)
+            .await?)
+    }
+
+    /// 刷新心跳。`None` 表示该 Node 从未注册。`true` 表示应停止接新机。
+    pub async fn heartbeat(
+        &self,
+        node_id: &NodeId,
+        now_ms: u64,
+    ) -> Result<Option<bool>, LifecycleError> {
+        Ok(self.store.heartbeat(node_id, now_ms).await?)
+    }
+
+    /// 按 §4.3 判定节点存活：15 秒无心跳进宽限，宽限 10 秒后判死并停掉旧写者。
+    ///
+    /// 顺序不能倒：先把该节点上的 Machine 落终态，才有资格递增 Epoch——
+    /// `advance_epoch` 与 `grant_lease` 一样，撞上活跃 Machine 会拒绝。
+    pub async fn detect_dead_nodes(
+        &self,
+        now_ms: u64,
+        suspect_after_ms: u64,
+        grace_ms: u64,
+    ) -> Result<NodeReport, LifecycleError> {
+        let mut report = NodeReport::default();
+
+        for node_id in self
+            .store
+            .stale_active_nodes(now_ms.saturating_sub(suspect_after_ms))
+            .await?
+        {
+            if self
+                .store
+                .set_node_state(&node_id, mm_core::NodeState::Active, mm_core::NodeState::Suspect)
+                .await?
+            {
+                report.suspected += 1;
+            }
+        }
+
+        // 宽限从"最后一次心跳"起算，所以判死阈值是 无心跳 > suspect_after + grace。
+        let dead_before_ms = now_ms
+            .saturating_sub(suspect_after_ms)
+            .saturating_sub(grace_ms);
+        for node_id in self.store.stale_suspect_nodes(dead_before_ms).await?
+        {
+            if !self
+                .store
+                .set_node_state(&node_id, mm_core::NodeState::Suspect, mm_core::NodeState::Dead)
+                .await?
+            {
+                continue;
+            }
+            report.declared_dead += 1;
+
+            let machines = self.store.machines_on_node(&node_id).await?;
+            let mut fenced: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+            for machine in &machines {
+                match self
+                    .transition(&machine.machine_id, machine.version, MachineEvent::Fail, now_ms)
+                    .await
+                {
+                    Ok(_) => report.machines_failed += 1,
+                    // 别人先落终态了，也达到了目的。
+                    Err(_) => {}
+                }
+                if fenced.insert(machine.workspace_id.to_string()) {
+                    let epoch = self.store.workspace(&machine.workspace_id).await?.epoch;
+                    if self.store.advance_epoch(&machine.workspace_id, epoch).await.is_ok() {
+                        report.workspaces_fenced += 1;
+                    }
+                }
+            }
+        }
+
         Ok(report)
     }
 
