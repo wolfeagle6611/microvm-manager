@@ -11,6 +11,7 @@
 | `proto/mm/v1/exec.proto` | `ExecService`：`Exec` / `GetExec` / `KillExec` | mm-proxy（数据面） |
 | `proto/mm/v1/control.proto` | `ControlService`：Workspace / Lease / 池 / 用量 | mm-controller |
 | `proto/mm/v1/internal.proto` | `InternalService.Hello`：vsock 握手 | mm-broker ↔ computerd |
+| `proto/mm/v1/node.proto` | `NodeService` 起停排干与对账；`NodeControl` 注册与心跳 | mm-controller ↔ mm-node-agent |
 
 `computerd` 的文件系统与 exec RPC 由它自己的协议承担。本仓只固定握手，因为版本协商是平台的责任。
 

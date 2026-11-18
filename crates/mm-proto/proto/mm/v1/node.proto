@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package mm.v1;
+
+import "mm/v1/errors.proto";
+
+// 节点面：controller → node-agent。
+//
+// controller 只说"起一台""排干""停一台""报一下你在跑什么"，不关心底下是
+// Firecracker 还是 Kata。Sandbox Class 只作为起机参数出现，由 node-agent 决定具体驱动。
+//
+// 节点自报身份与心跳走 NodeControl（node-agent → controller），见 §4.3 孤儿回收。
+service NodeService {
+  rpc StartMachine(StartMachineRequest) returns (StartMachineResponse);
+  rpc DrainMachine(DrainMachineRequest) returns (DrainMachineResponse);
+  rpc StopMachine(StopMachineRequest) returns (StopMachineResponse);
+  rpc ListMachines(ListMachinesRequest) returns (ListMachinesResponse);
+}
+
+message StartMachineRequest {
+  string machine_id = 1;
+  string workspace_id = 2;
+  int64 epoch = 3;             // 起机后由 broker 用它与 HEAD 比对
+  uint32 vcpu = 4;             // 具体数值。档位是控制面概念，节点不需要知道档位名
+  uint32 mem_mib = 5;
+  string sandbox_class = 6;    // 空串表示节点默认 Class
+  string broker_endpoint = 7;  // computerd 要连的地址
+}
+
+message StartMachineResponse {
+  string machine_id = 1;
+  string addr = 2;             // 节点内网可达地址 host:port
+}
+
+message DrainMachineRequest {
+  string machine_id = 1;
+  uint32 timeout_ms = 2;       // 0 表示节点默认。超时由双方各自判定
+}
+
+// 成功返回表示该 Machine 的脏页已全部提交完成。
+message DrainMachineResponse {}
+
+message StopMachineRequest {
+  string machine_id = 1;
+}
+
+message StopMachineResponse {}
+
+message ListMachinesRequest {}
+
+// 节点上实际在跑的 Machine。controller 用它和库里的记录比对，找出孤儿。
+message ListMachinesResponse {
+  repeated MachineRef machines = 1;
+}
+
+message MachineRef {
+  string machine_id = 1;
+  int64 epoch = 2;
+  string sandbox_class = 3;
+  bytes state = 4;             // 节点自报的观测值，仅供诊断；不作为状态机权威
+}
+
+// 节点面：node-agent → controller。
+service NodeControl {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+message RegisterRequest {
+  string node_id = 1;
+  string addr = 2;             // NodeService 的监听地址
+  uint32 cpu_total = 3;
+  uint32 mem_mib_total = 4;
+}
+
+message RegisterResponse {
+  uint32 heartbeat_interval_ms = 1; // 由 controller 下发，避免两侧配置漂移
+}
+
+message HeartbeatRequest {
+  string node_id = 1;
+  uint32 machines_running = 2;
+  uint32 mem_mib_committed = 3;     // 已分配的 guest 内存，用于池水位
+  uint32 mem_mib_dirty = 4;         // broker 待提交脏页，供 §5.2 的节点上限
+}
+
+message HeartbeatResponse {
+  bool draining = 1;                // true 表示节点应停止接新 Machine
+  MmErrorDetail error = 2;          // 节点应下线时带 EIO 或 EACCES
+}

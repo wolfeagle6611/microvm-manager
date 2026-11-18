@@ -5,6 +5,7 @@ fn main() {
         "proto/mm/v1/exec.proto",
         "proto/mm/v1/control.proto",
         "proto/mm/v1/internal.proto",
+        "proto/mm/v1/node.proto",
     ];
     for p in protos {
         println!("cargo:rerun-if-changed={p}");
