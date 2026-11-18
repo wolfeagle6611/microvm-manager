@@ -10,6 +10,7 @@ use mm_core::{
 };
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::Row;
+use std::net::SocketAddr;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -29,6 +30,8 @@ pub enum StoreError {
     },
     #[error("machine {id} has unknown state {raw:?}")]
     UnknownState { id: String, raw: String },
+    #[error("machine {id} has unparseable address {raw:?}")]
+    BadAddr { id: String, raw: String },
     #[error(transparent)]
     IllegalTransition(#[from] mm_core::TransitionError),
     #[error("database error: {0}")]
@@ -50,6 +53,24 @@ pub struct NewMachine<'a> {
 pub struct Transition {
     pub state: MachineState,
     pub version: u64,
+}
+
+/// Workspace 的只读快照。控制面需要它来决定起机参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+    pub epoch: Epoch,
+    pub spec: Spec,
+    pub sandbox_class: SandboxClass,
+}
+
+/// 当前占着 Workspace 的那台 Machine。终态的不算。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMachine {
+    pub machine_id: MachineId,
+    pub epoch: Epoch,
+    pub state: MachineState,
+    pub version: u64,
+    pub addr: Option<SocketAddr>,
 }
 
 pub struct Store {
@@ -91,6 +112,92 @@ impl Store {
         if result.rows_affected() == 0 {
             return Err(StoreError::WorkspaceExists {
                 workspace: id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// 读 Workspace 的起机参数与当前 Epoch。
+    pub async fn workspace(&self, id: &WorkspaceId) -> Result<WorkspaceSnapshot, StoreError> {
+        let row = sqlx::query(
+            "select state_epoch, spec_vcpu, spec_mem_mib, sandbox_class from workspaces where id = $1",
+        )
+        .bind(id.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::WorkspaceNotFound {
+            workspace: id.to_string(),
+        })?;
+
+        let vcpu: i16 = row.try_get("spec_vcpu")?;
+        let mem_mib: i32 = row.try_get("spec_mem_mib")?;
+        let raw_class: String = row.try_get("sandbox_class")?;
+
+        Ok(WorkspaceSnapshot {
+            epoch: epoch_from_i64(row.try_get("state_epoch")?)?,
+            spec: Spec::new(u8::try_from(vcpu).unwrap_or(0), u32::try_from(mem_mib).unwrap_or(0))
+                .map_err(|e| StoreError::Db(sqlx::Error::Protocol(e.to_string())))?,
+            sandbox_class: SandboxClass::parse(&raw_class).ok_or_else(|| {
+                StoreError::Db(sqlx::Error::Protocol(format!(
+                    "bad sandbox class {raw_class:?}"
+                )))
+            })?,
+        })
+    }
+
+    /// 当前占着该 Workspace 的 Machine。终态的不返回。
+    pub async fn active_machine(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<ActiveMachine>, StoreError> {
+        let row = sqlx::query(
+            "select id, epoch, state, version, addr from machines
+             where workspace_id = $1 and state not in ('stopped', 'failed')",
+        )
+        .bind(workspace_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: String = row.try_get("id")?;
+        let raw_state: String = row.try_get("state")?;
+        let raw_addr: Option<String> = row.try_get("addr")?;
+
+        Ok(Some(ActiveMachine {
+            state: MachineState::parse(&raw_state).ok_or_else(|| StoreError::UnknownState {
+                id: id.clone(),
+                raw: raw_state,
+            })?,
+            addr: match raw_addr {
+                Some(raw) => Some(raw.parse().map_err(|_| StoreError::BadAddr {
+                    id: id.clone(),
+                    raw,
+                })?),
+                None => None,
+            },
+            machine_id: MachineId::parse(&id)
+                .map_err(|e| StoreError::Db(sqlx::Error::Protocol(e.to_string())))?,
+            epoch: epoch_from_i64(row.try_get("epoch")?)?,
+            version: u64::try_from(row.try_get::<i64, _>("version")?).unwrap_or(0),
+        }))
+    }
+
+    /// 记录起机后的可达地址。幂等：同一地址重复写入结果一致。
+    pub async fn record_endpoint(
+        &self,
+        machine_id: &MachineId,
+        addr: SocketAddr,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query("update machines set addr = $2 where id = $1")
+            .bind(machine_id.as_str())
+            .bind(addr.to_string())
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::MachineNotFound {
+                id: machine_id.to_string(),
             });
         }
         Ok(())
