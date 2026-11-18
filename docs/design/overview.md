@@ -115,7 +115,7 @@ sequenceDiagram
 
 1. controller 置 Machine 为 `DRAINING`，撤销 Route。
 2. `computerd` 发起全量 `fsync`。broker 刷完该 Machine 的全部脏页，完成一次组提交，再 CAS 写 `HEAD`。
-3. 60 秒内未完成 → **拒绝 suspend**，返回 `409` 并告警。不静默丢数据。
+3. 60 秒内未完成 → **拒绝 suspend**，返回 `504 ETIMEDOUT` 并告警。不静默丢数据。
 4. 刷新确认后，node agent 杀 VM，释放 Lease。
 5. **Epoch 不回退**。下次 resume 递增。
 
@@ -375,6 +375,7 @@ KillExec(exec_id, signal)
 | 幂等键命中但 Machine 已换 | 返回原结果，不重跑 |
 | 同 Workspace 并发 | 第二个返回 `EEXEC_BUSY`（409），除非显式 `allow_concurrent=true` |
 | 执行身份 | `exec_id = (machine_id, epoch, seq)`。见 §3.5 |
+| 终态保留 | 终态与尾窗保留 24 小时，与幂等键窗口一致。过期后 `GetExec` 返回 `ENOENT`；全文日志不受此限，它属于 Workspace |
 
 ### 7.4 输出契约
 
@@ -484,7 +485,7 @@ crates/
 1. Workspace 从 Node A 移到 Node B，数据逐字节一致。
 2. 手工触发双写（伪造旧 epoch 的 broker）→ `HEAD` 条件写被拒，`fenced_write_rejected_total` 递增；同一轮对 `blk` 的写入不改变任何已引用字节。
 3. `kill -9` broker，数据不丢，重启后自动恢复；未组提交的写入丢失，`fsync` 已返回的写入保留。
-4. drain 超时路径可复现：注入慢上传，`suspend` 返回 409。
+4. drain 超时路径可复现：注入慢上传，`suspend` 返回 `504 ETIMEDOUT`。
 5. `npm install` 到 Ignore Path → drain 上传 0 字节；同一负载写到非 Ignore Path → 记录 `object_put_total` 与 drain 秒数，与 60 秒上限对照。
 6. GC 在写入进行时运行 → 被 `HEAD` 引用的块一个不删；删除后空间回收，`object_gc_freed_bytes` 达标。
 

@@ -57,6 +57,54 @@ impl Spec {
     }
 }
 
+/// 默认档位表。档位名是线上契约（`Workspace.spec`），数值 `Spec` 是内部表示。
+///
+/// 档位属于容量配置：改表不改协议。未知档位名返回 `EINVAL`。
+pub const DEFAULT_TIERS: &[(&str, u8, u32)] = &[
+    ("1c1g", 1, 1024),
+    ("2c2g", 2, 2048),
+    ("4c8g", 4, 8192),
+    ("8c16g", 8, 16384),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TierError {
+    Unknown { name: String },
+}
+
+impl fmt::Display for TierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { name } => write!(f, "unknown spec tier {name:?}"),
+        }
+    }
+}
+
+impl std::error::Error for TierError {}
+
+impl Spec {
+    /// 线上档位名 → 数值规格。解析在边界发生一次。
+    pub fn from_tier(name: &str) -> Result<Self, TierError> {
+        let (_, vcpu, mem_mib) = DEFAULT_TIERS
+            .iter()
+            .find(|(tier, _, _)| *tier == name)
+            .ok_or_else(|| TierError::Unknown {
+                name: name.to_owned(),
+            })?;
+        Spec::new(*vcpu, *mem_mib).map_err(|_| TierError::Unknown {
+            name: name.to_owned(),
+        })
+    }
+
+    /// 数值规格 → 档位名。不是标准档位时返回 `None`。
+    pub fn tier(&self) -> Option<&'static str> {
+        DEFAULT_TIERS
+            .iter()
+            .find(|(_, vcpu, mem_mib)| *vcpu == self.vcpu && *mem_mib == self.mem_mib)
+            .map(|(tier, _, _)| *tier)
+    }
+}
+
 /// Machine 的底层隔离实现类别。决定节点上由哪个驱动起机。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum SandboxClass {
@@ -108,6 +156,31 @@ mod tests {
             Spec::new(1, MAX_MEM_MIB + 1),
             Err(SpecError::MemTooLarge { max: MAX_MEM_MIB })
         );
+    }
+
+    #[test]
+    fn tier_names_round_trip() {
+        for (name, vcpu, mem_mib) in DEFAULT_TIERS {
+            let spec = Spec::from_tier(name).expect("known tier");
+            assert_eq!((spec.vcpu(), spec.mem_mib()), (*vcpu, *mem_mib));
+            assert_eq!(spec.tier(), Some(*name));
+        }
+    }
+
+    #[test]
+    fn unknown_tier_is_rejected() {
+        assert_eq!(
+            Spec::from_tier("9c999g"),
+            Err(TierError::Unknown {
+                name: "9c999g".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn non_standard_spec_has_no_tier() {
+        let spec = Spec::new(3, 3000).expect("valid");
+        assert_eq!(spec.tier(), None);
     }
 
     #[test]

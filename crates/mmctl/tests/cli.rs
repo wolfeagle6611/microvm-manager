@@ -68,10 +68,8 @@ fn full_lifecycle_from_the_command_line() {
         &workspace,
         "--tenant",
         &tenant,
-        "--vcpu",
-        "2",
-        "--mem-mib",
-        "2048",
+        "--spec",
+        "2c2g",
     ]));
     assert_eq!(value(&created, "epoch"), "1");
 
@@ -104,6 +102,44 @@ fn full_lifecycle_from_the_command_line() {
     let resumed = stdout(&session.run(&["status", &workspace]));
     assert_eq!(value(&resumed, "machine_state"), "ready");
     assert_eq!(value(&resumed, "epoch"), "3");
+}
+
+#[test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+fn unknown_tier_is_a_clean_error() {
+    let session = Session::new();
+    let output = session.run(&[
+        "create-workspace",
+        "--id",
+        &unique("ws"),
+        "--tenant",
+        &unique("t"),
+        "--spec",
+        "9c999g",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown spec tier"), "unexpected stderr: {stderr}");
+}
+
+#[test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+fn spec_and_numeric_flags_conflict() {
+    let session = Session::new();
+    let output = session.run(&[
+        "create-workspace",
+        "--id",
+        &unique("ws"),
+        "--tenant",
+        &unique("t"),
+        "--spec",
+        "2c2g",
+        "--vcpu",
+        "2",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("不能同时给"), "unexpected stderr: {stderr}");
 }
 
 #[test]

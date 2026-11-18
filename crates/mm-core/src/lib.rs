@@ -10,4 +10,4 @@ pub mod spec;
 pub use ids::{IdError, MachineId, NodeId, TenantId, WorkerId, WorkspaceId};
 pub use lease::{Epoch, Lease, LeaseError};
 pub use machine::{Machine, MachineEvent, MachineState, TransitionError};
-pub use spec::{SandboxClass, Spec, SpecError};
+pub use spec::{SandboxClass, Spec, SpecError, TierError, DEFAULT_TIERS};

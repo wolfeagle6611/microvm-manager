@@ -32,10 +32,13 @@ enum Command {
         id: String,
         #[arg(long)]
         tenant: String,
-        #[arg(long, default_value_t = 1)]
-        vcpu: u8,
-        #[arg(long, default_value_t = 1024)]
-        mem_mib: u32,
+        /// 档位名，例如 2c2g。与 --vcpu/--mem-mib 二选一。
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long)]
+        vcpu: Option<u8>,
+        #[arg(long)]
+        mem_mib: Option<u32>,
         #[arg(long, default_value = "firecracker")]
         class: String,
     },
@@ -85,10 +88,11 @@ async fn main() -> Result<()> {
         Command::CreateWorkspace {
             id,
             tenant,
+            spec,
             vcpu,
             mem_mib,
             class,
-        } => create_workspace(&config, &id, &tenant, vcpu, mem_mib, &class).await,
+        } => create_workspace(&config, &id, &tenant, spec, vcpu, mem_mib, &class).await,
         Command::Run { workspace } => run(&config, &workspace).await,
         Command::Suspend { workspace } => suspend(&config, &workspace).await,
         Command::Sweep {
@@ -111,8 +115,9 @@ async fn create_workspace(
     config: &Config,
     id: &str,
     tenant: &str,
-    vcpu: u8,
-    mem_mib: u32,
+    tier: Option<String>,
+    vcpu: Option<u8>,
+    mem_mib: Option<u32>,
     class: &str,
 ) -> Result<()> {
     let store = open_store(config).await?;
@@ -121,7 +126,7 @@ async fn create_workspace(
         .create_workspace(
             &workspace,
             &TenantId::parse(tenant).context("tenant id")?,
-            Spec::new(vcpu, mem_mib).context("spec")?,
+            resolve_spec(tier.as_deref(), vcpu, mem_mib)?,
             SandboxClass::parse(class).ok_or_else(|| anyhow!("unknown sandbox class {class}"))?,
         )
         .await?;
@@ -209,6 +214,17 @@ async fn status(config: &Config, workspace: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 档位名与数值规格二选一。同时给视为参数错误。
+fn resolve_spec(tier: Option<&str>, vcpu: Option<u8>, mem_mib: Option<u32>) -> Result<Spec> {
+    match (tier, vcpu, mem_mib) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            Err(anyhow!("--spec 与 --vcpu/--mem-mib 不能同时给"))
+        }
+        (Some(name), None, None) => Ok(Spec::from_tier(name)?),
+        (None, vcpu, mem_mib) => Ok(Spec::new(vcpu.unwrap_or(1), mem_mib.unwrap_or(1024))?),
+    }
 }
 
 async fn open_store(config: &Config) -> Result<Store> {

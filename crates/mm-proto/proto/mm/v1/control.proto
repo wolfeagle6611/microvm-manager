@@ -18,7 +18,7 @@ service ControlService {
 message Workspace {
   string workspace_id = 1;
   string tenant_id = 2;
-  string spec = 3;          // vCPU 与内存的档位标识，不是数值
+  string spec = 3;          // 档位名，不是数值。档位表见 mm-core 的 DEFAULT_TIERS；未知档位返回 EINVAL
   string sandbox_class = 4; // 只能是租户白名单内的值；越界返回 ECLASS_NOT_ALLOWED
   int64 state_epoch = 5;    // 当前 Epoch。每次建 Lease 递增
   int64 created_at_unix_ms = 6;
