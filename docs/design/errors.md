@@ -1,58 +1,118 @@
 # 错误码
 
-本文件是错误码表的唯一权威。`crates/mm-proto/src/lib.rs` 的 `Code` 是它的 Rust 形状。
-新增码的顺序是：先改本文件，再改 `Code`、`ALL`、`grpc()`、`http()`、`retry()`。
+本文是 `mm-proto` 的错误码权威表。`mm-core`、`mm-store`、各服务都从这里取码。码是线上字符串，稳定；Rust 枚举名可以改。
 
-## 1. 规则
+## 1. 三条规则
 
-1. 码是线上字符串，一经发布不再改名。Rust 变体名可以改。
-2. 内部码没有 gRPC 码，也没有 HTTP 码。误投到公网时映射返回 `None`。
-3. 非零退出码不是错误。它是 `Status::STATUS_FAILED` 加 `exit_code`，不带错误码。
-4. 调用方按 `code` 分支，不按 `fields` 里字段是否存在分支。
-5. 未知码：`code_from_str()` 返回 `None`，调用方自行降级，不猜。
+1. **一个码一个意思。** 不许为同一事实在两个服务里各起一个名字。
+2. **码走字符串，结构化字段走 map。** 调用方按 `code` 分支，不按字段是否存在分支。
+3. **非零退出码不是错误。** 命令失败是 `Status::Failed` + `exit_code`，不是错误码。
 
 ## 2. 码表
 
-`HTTP` 一列只对公网 HTTP 面生效；gRPC 面用 `gRPC` 一列。
+| 码 | 含义 | 面 | gRPC | HTTP | 可重试 | 字段 |
+|---|---|---|---|---|---|---|
+| `EINVAL` | 参数不合法：相对路径、`..` 越界、缺必填 | 公网 | `InvalidArgument` | 400 | 否 | `path` |
+| `EACCES` | 权限拒绝：符号链接越界、租户不匹配 | 公网 | `PermissionDenied` | 403 | 否 | `path` |
+| `EROFS` | 写只读区：`/.mm`、只读挂载根 | 公网 | `FailedPrecondition` | 403 | 否 | `path` |
+| `ENOENT` | 对象不存在：路径、`exec_id` 从未存在、Ignore Path 对外不可见 | 公网 | `NotFound` | 404 | 否 | `path` / `exec_id` |
+| `EEXEC_LOST` | 执行属于已消失的 Machine 或旧 Epoch | 公网 | `FailedPrecondition` | 410 | 否 | `exec_id`, `machine_id`, `epoch` |
+| `EIO` | 底层读失败：broker 不可达、对象存储错误 | 公网 | `Unavailable` | 503 | 是（换请求，不重放同一 exec） | `path` |
+| `ECANCELLED` | 调用方取消，或断连导致终止 | 公网 | `Cancelled` | —（连接已断） | 否 | `exec_id` |
+| `ETIMEDOUT` | 超过 `timeout` 上限，或 suspend drain 超时 | 公网 | `DeadlineExceeded` | 504 | 是（drain 超时）/ 否（exec 超时） | `exec_id` / `timeout_ms` |
+| `EEXEC_BUSY` | 同 Workspace 已有执行在跑，且未给 `allow_concurrent` | 公网 | `Aborted` | 409 | 是（等前一条结束） | `workspace_id`, `running_exec_id` |
+| `ELEASE_CONFLICT` | Workspace 已有 Lease | 公网 | `Aborted` | 409 | 是（稍后重试） | `workspace_id`, `holder` |
+| `ECLASS_NOT_ALLOWED` | 请求的 Sandbox Class 不在租户白名单 | 公网 | `PermissionDenied` | 403 | 否 | `sandbox_class` |
+| `EQUOTA_CONCURRENCY` | 租户并发 Machine 数超限 | 公网 | `ResourceExhausted` | 403 | 否（本窗口） | `tenant`, `limit` |
+| `EQUOTA_MINUTES` | 租户月度机时超限 | 公网 | `ResourceExhausted` | 403 | 否（本窗口） | `tenant`, `limit` |
+| `ECAPACITY` | 池无 Worker 且无法冷启 | 公网 | `ResourceExhausted` | 429 | 是（按 `retry_after_ms`） | `retry_after_ms` |
+| `EMACHINE_FAILED` | Machine 启动或挂载失败，进入 `FAILED` | 公网 | `FailedPrecondition` | 409 | 是（重建 Lease 后重试） | `machine_id`, `phase` |
+| `EINTERNAL` | 未分类的服务器错误 | 公网 | `Internal` | 500 | 是（有上限） | — |
+| `EPOCH_STALE` | 写者持有的 Epoch 已过期 | 内部 | — | — | 否（写者自杀） | `epoch`, `current_epoch` |
+| `EPROTO_MISMATCH` | vsock 握手版本不匹配 | 内部 | — | — | 否（Machine `FAILED`） | `want`, `got` |
+| `ECHUNK_HASH` | chunk 内容与声明的哈希不符 | 内部 | — | — | 否 | `path`, `hash` |
 
-| 码 | 何时出现 | gRPC | HTTP | 重试 |
-|---|---|---|---|---|
-| `EINVAL` | 请求参数非法：ID 格式、`spec` 未知、`cwd` 非绝对路径、超时超上限 | `InvalidArgument` | 400 | 否，改了再来 |
-| `EACCES` | 调用方无权访问该 Workspace 或该 Tenant | `PermissionDenied` | 403 | 否 |
-| `EROFS` | 写操作落在只读阶段，例如 drain 期间的写入 | `FailedPrecondition` | 403 | 否 |
-| `ENOENT` | Workspace 或 Exec 不存在 | `NotFound` | 404 | 否 |
-| `EEXEC_LOST` | `exec_id` 对应的执行已换代（Epoch 变了）或已回收 | `FailedPrecondition` | 410 | 否，重跑会改变状态 |
-| `EIO` | 底层 IO 失败：对象存储不可达、块读写错误 | `Unavailable` | 503 | 是，退避 |
-| `ECANCELLED` | 调用方断连或主动取消 | `Cancelled` | 无 | 否 |
-| `ETIMEDOUT` | 执行超时，或 `suspend` 的 drain 超时 | `DeadlineExceeded` | 504 | 由调用方决定 |
-| `EEXEC_BUSY` | 同一 Workspace 已有执行在跑，且请求未带 `allow_concurrent` | `Aborted` | 409 | 由调用方决定 |
-| `ELEASE_CONFLICT` | 该 Workspace 的 Lease 被其他调用方持有 | `Aborted` | 409 | 由调用方决定，通常带 `retry_after_ms` |
-| `ECLASS_NOT_ALLOWED` | 请求的 Sandbox Class 不在租户白名单内 | `PermissionDenied` | 403 | 否 |
-| `EQUOTA_CONCURRENCY` | 租户并发 Machine 数已达上限 | `ResourceExhausted` | 403 | 否，客户自己扩容 |
-| `EQUOTA_MINUTES` | 租户机时配额耗尽 | `ResourceExhausted` | 403 | 否，客户自己扩容 |
-| `ECAPACITY` | 平台容量不足，池空且无法冷启 | `ResourceExhausted` | 429 | 是，退避；响应带 `retry_after_ms` |
-| `EMACHINE_FAILED` | Machine 起机失败或中途死亡 | `FailedPrecondition` | 409 | 由调用方决定 |
-| `EINTERNAL` | 平台自身错误 | `Internal` | 500 | 由调用方决定 |
+`EPOCH_STALE`、`EPROTO_MISMATCH`、`ECHUNK_HASH` 只在内部面出现。它们不得出现在公网响应里。公网只看到 `EEXEC_LOST`、`EIO`、`ECAPACITY` 或 `EINTERNAL`。
 
-配额与容量刻意分成两个 4xx：
+## 3. 线上形状
 
-- `403 EQUOTA_*` 表示"你该扩容了"，重试无用。
-- `429 ECAPACITY` 表示"平台在扩容"，重试有用。
+```proto
+message MmErrorDetail {
+  string code = 1;                  // 上表的字符串，稳定
+  map<string, string> fields = 2;   // 按 code 解释
+  uint32 retry_after_ms = 3;        // 只对可重试码生效
+}
+```
 
-## 3. 内部码
+gRPC 放在二元 metadata `mm-error-bin`（值为 `MmErrorDetail` 的 protobuf 编码）。HTTP 放在响应体的 `error` 字段。两处共用同一个 `MmErrorDetail`。
 
-只出现在 `broker ↔ computerd` 与对象存储校验路径上。公网不得出现，由 `tests::internal_codes_never_reach_public` 守。
+定义在 `crates/mm-proto/proto/mm/v1/errors.proto`。`protoc` 校验通过。
 
-| 码 | 何时出现 |
+## 4. Rust 形状
+
+```rust
+pub enum Code { EInval, EAcces, ERofs, ENoEnt, EExecLost, EIo, ... }
+
+impl Code {
+    pub fn as_str(self) -> &'static str;   // 线上字符串
+    pub fn grpc(self) -> Option<tonic::Code>;
+    pub fn http(self) -> Option<u16>;
+    pub fn retryable(self) -> bool;
+}
+
+pub struct MmError {
+    pub code: Code,
+    pub fields: BTreeMap<String, String>,
+    pub retry_after: Option<Duration>,
+    pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+```
+
+四件事交给编译器守住：
+
+1. 每个码必须有 `as_str`。新增变体不补映射就编译失败（`match` 穷尽）。
+2. 内部码的 `grpc()` 与 `http()` 返回 `None`。误投到公网是类型错误，不是约定。
+3. `retryable()` 与 §2 的表一一对应，用同一个 `match` 写。
+4. `source` 只用于日志与堆栈，不进线上。
+
+映射发生在服务边界。`mm-core`、`mm-store`、`mm-broker` 的内部函数只返回 `MmError`，不再各自拼字符串。
+
+实现：`crates/mm-proto/src/lib.rs`。七个单测守着上表：表完整性、内部码无公网映射、`ECANCELLED` 无 HTTP 码、重试建议、`Status` 往返、无 detail 的 `Status`、未知码。
+
+```sh
+cargo test -p mm-proto
+```
+
+## 5. 重试语义
+
+| 情形 | 做法 |
 |---|---|
-| `EPOCH_STALE` | broker 收到的写入或挂载请求携带的 Epoch 小于当前值。收到方必须立即停写，见 ADR-0002 |
-| `EPROTO_MISMATCH` | `InternalService.Hello` 的协议版本不兼容，用于定位哪一侧旧 |
-| `ECHUNK_HASH` | 传输块的内容哈希与元数据不符，块必须丢弃重取 |
+| `ECAPACITY`、`EIO` | 按 `retry_after_ms` 退避重试同一请求 |
+| `ELEASE_CONFLICT` | 稍后重试。不排队，不阻塞 |
+| `EINTERNAL` | 有上限的重试，超限就报给调用方 |
+| `EEXEC_LOST`、`ETIMEDOUT`、`ECANCELLED` | 不自动重试。命令不重放，要不要重提由调用方决定 |
+| 幂等键命中 | 直接返回原结果。不重跑，不看 Machine 是否还在 |
 
-## 4. 待定
+## 6. 不许新增的码
 
-以下语义尚未定稿。定稿前，实现方按当前 `Code` 表执行，不新增码。
+| 码 | 理由 | 用什么 |
+|---|---|---|
+| `ESYNC_LOST` | 本平台没有同步对端。丢掉的数据只在 Machine 销毁时出现 | `ENOENT` 或 `EIO` |
+| `ENOTFOUND` / `EUNKNOWN` | 与 `ENOENT`、`EINTERNAL` 同义 | 复用 |
+| `ETRUNCATED` | 截断是结果字段，不是错误 | `truncated=true` |
+| 各服务私有码（如 `EBROKER_DOWN`） | 同一事实多一个名字 | `EIO` + `fields` |
 
-1. `ETIMEDOUT` 现在承担两种触发：执行超时与 `suspend` 的 drain 超时。`overview.md` §3.2 写的是"drain 超时返回 409"，而本表的 HTTP 映射是 504。两者需选一：统一为 504，或 drain 超时改用 `EROFS` / `ELEASE_CONFLICT` 一类 409 码。
-2. `EROFS` 的确切触发点未定：drain 期间的写入是否拒绝、还是排队。
-3. `EEXEC_LOST` 的保留窗口未定。`exec.proto` 的 `GetExec` 要求执行终态可查，但"断连即终止"（ADR-0001 的推论）没有说明终态保留多久。
+## 7. 与 §7.5 路径规则、§3.6 握手、§6.3 准入的对应
+
+| 设计位置 | 码 |
+|---|---|
+| §7.5 相对路径、`..` 越界 | `EINVAL` |
+| §7.5 符号链接越界 | `EACCES` |
+| §7.5 写 `/.mm`、只读子树 | `EROFS` |
+| §7.5 Ignore Path 对外不可见 | `ENOENT` |
+| §4.4 broker 不可达 | `EIO` |
+| §3.5 / §7.3 执行身份 | `EEXEC_LOST`、`ENOENT`、`ECANCELLED`、`ETIMEDOUT` |
+| §7.3 同 Workspace 并发 | `EEXEC_BUSY` |
+| §3.4 状态机进 `FAILED` | `EMACHINE_FAILED` |
+| §3.6 版本握手 | `EPROTO_MISMATCH`（内部） |
+| §6.3 准入 | `ELEASE_CONFLICT`、`ECLASS_NOT_ALLOWED`、`EQUOTA_*`、`ECAPACITY` |
