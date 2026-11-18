@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/mm-core", "crates/mm-store"]
+
+[workspace.package]
+edition = "2021"
+license = "proprietary"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
