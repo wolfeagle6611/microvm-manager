@@ -34,6 +34,7 @@ struct Fixture {
     lifecycle: Lifecycle,
     store: Store,
     driver: Arc<MockDriver>,
+    node: NodeId,
     workspace: WorkspaceId,
 }
 
@@ -42,10 +43,12 @@ impl Fixture {
         let store = Store::connect(&dsn()).await.expect("connect");
         store.migrate().await.expect("migrate");
         let driver = Arc::new(MockDriver::new());
+        // 每台 fixture 用自己的 Node：sweeper 按节点过滤，否则会扫到别的测试的 Machine。
+        let node = NodeId::parse(&unique("node")).expect("valid");
         let lifecycle = Lifecycle::new(
             Store::connect(&dsn()).await.expect("connect"),
             driver.clone(),
-            NodeId::parse("n-1").expect("valid"),
+            node.clone(),
             60_000,
             "vsock://3",
         );
@@ -65,8 +68,20 @@ impl Fixture {
             lifecycle,
             store,
             driver,
+            node,
             workspace,
         }
+    }
+
+    async fn lifecycle_with_drain_timeout(&self, timeout: std::time::Duration) -> Lifecycle {
+        Lifecycle::new(
+            Store::connect(&dsn()).await.expect("connect"),
+            self.driver.clone(),
+            self.node.clone(),
+            60_000,
+            "vsock://3",
+        )
+        .with_drain_timeout(timeout)
     }
 
     async fn epoch(&self) -> u64 {
@@ -216,4 +231,107 @@ async fn concurrent_ensure_running_creates_one_machine() {
     assert_eq!(a, b);
     assert_eq!(fixture.driver.start_count(), 1, "只能起一台");
     assert_eq!(fixture.epoch().await, 2, "只能消耗一个 Epoch");
+}
+
+#[tokio::test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+async fn suspend_drains_before_stopping() {
+    let fixture = Fixture::new().await;
+    fixture
+        .lifecycle
+        .ensure_running(&fixture.workspace, NOW_MS)
+        .await
+        .expect("run");
+
+    fixture
+        .lifecycle
+        .suspend(&fixture.workspace, NOW_MS)
+        .await
+        .expect("suspend");
+
+    let calls = fixture.driver.call_log();
+    let drain_at = calls
+        .iter()
+        .position(|c| matches!(c, mm_sandbox::mock::Call::Drain(_)))
+        .expect("必须 drain");
+    let stop_at = calls
+        .iter()
+        .position(|c| matches!(c, mm_sandbox::mock::Call::Stop(_)))
+        .expect("必须 stop");
+    assert!(drain_at < stop_at, "drain 必须在 stop 之前：{calls:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+async fn drain_timeout_refuses_suspend_and_keeps_the_machine() {
+    let fixture = Fixture::new().await;
+    fixture
+        .lifecycle
+        .ensure_running(&fixture.workspace, NOW_MS)
+        .await
+        .expect("run");
+
+    // drain 要 10 秒，控制面只等 50 毫秒。
+    fixture.driver.block_drain(std::time::Duration::from_secs(10));
+    let lifecycle = fixture
+        .lifecycle_with_drain_timeout(std::time::Duration::from_millis(50))
+        .await;
+
+    let error = lifecycle
+        .suspend(&fixture.workspace, NOW_MS)
+        .await
+        .expect_err("必须拒绝 suspend");
+    assert!(
+        matches!(error, mm_controller::LifecycleError::DrainTimeout { .. }),
+        "意外的错误：{error:?}"
+    );
+
+    let active = fixture
+        .store
+        .active_machine(&fixture.workspace)
+        .await
+        .expect("query")
+        .expect("machine must stay");
+    assert_eq!(
+        active.state,
+        mm_core::MachineState::Draining,
+        "超时后必须留在 Draining，不能落终态"
+    );
+    assert_eq!(fixture.driver.stop_count(), 0, "超时不得停机");
+}
+
+#[tokio::test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+async fn sweeper_finishes_a_stuck_drain_after_timeout() {
+    let fixture = Fixture::new().await;
+    fixture
+        .lifecycle
+        .ensure_running(&fixture.workspace, NOW_MS)
+        .await
+        .expect("run");
+
+    fixture.driver.block_drain(std::time::Duration::from_secs(10));
+    let lifecycle = fixture
+        .lifecycle_with_drain_timeout(std::time::Duration::from_millis(50))
+        .await;
+    lifecycle
+        .suspend(&fixture.workspace, NOW_MS)
+        .await
+        .expect_err("timeout");
+
+    // 存储恢复：sweeper 下一轮重新 drain 并收尾。
+    fixture.driver.unblock_drain();
+    let report = fixture
+        .lifecycle
+        .sweep(NOW_MS + 30_001, 30_000, 10)
+        .await
+        .expect("sweep");
+
+    assert_eq!(report.suspended, 1, "{report:?}");
+    assert!(fixture
+        .store
+        .active_machine(&fixture.workspace)
+        .await
+        .expect("query")
+        .is_none());
 }

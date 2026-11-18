@@ -2,6 +2,7 @@
 //!
 //! 契约：
 //! - `start` 幂等。同一 `machine_id` 重复调用返回同一个地址。
+//! - `drain` 幂等。已提交完成时立即返回，不重复上传。
 //! - `stop` 幂等。机器不存在也算成功。
 
 use std::net::SocketAddr;
@@ -39,6 +40,11 @@ pub enum SandboxError {
 #[async_trait]
 pub trait SandboxDriver: Send + Sync {
     async fn start(&self, request: StartRequest) -> Result<MachineEndpoint, SandboxError>;
+
+    /// 等该 Machine 的脏页全部提交完成。已全部提交时立即返回。
+    ///
+    /// 它只负责"等"，不负责"超时后怎么办"：超时由控制面判定，处置是拒绝 suspend。
+    async fn drain(&self, machine_id: &MachineId) -> Result<(), SandboxError>;
 
     async fn stop(&self, machine_id: &MachineId) -> Result<(), SandboxError>;
 

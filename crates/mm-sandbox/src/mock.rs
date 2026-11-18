@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mm_core::MachineId;
@@ -12,6 +13,7 @@ use crate::{MachineEndpoint, SandboxDriver, SandboxError, StartRequest};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
     Start(MachineId),
+    Drain(MachineId),
     Stop(MachineId),
 }
 
@@ -20,6 +22,7 @@ struct State {
     running: BTreeMap<MachineId, MachineEndpoint>,
     calls: Vec<Call>,
     pending_failure: Option<SandboxError>,
+    drain_delay: Option<Duration>,
     next_port: u16,
 }
 
@@ -45,6 +48,20 @@ impl MockDriver {
 
     pub fn fail_next_start(&self, error: SandboxError) {
         self.lock().pending_failure = Some(error);
+    }
+
+    /// 让 `drain` 变慢，用于验证 drain 超时路径。
+    pub fn block_drain(&self, delay: Duration) {
+        self.lock().drain_delay = Some(delay);
+    }
+
+    pub fn unblock_drain(&self) {
+        self.lock().drain_delay = None;
+    }
+
+    /// 调用序列，用于断言先后顺序。
+    pub fn call_log(&self) -> Vec<Call> {
+        self.calls()
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -90,6 +107,19 @@ impl SandboxDriver for MockDriver {
         };
         state.running.insert(request.machine_id, endpoint);
         Ok(endpoint)
+    }
+
+    async fn drain(&self, machine_id: &MachineId) -> Result<(), SandboxError> {
+        let delay = {
+            let mut state = self.lock();
+            state.calls.push(Call::Drain(machine_id.clone()));
+            state.drain_delay
+        };
+        // 不持锁等待：否则并发的 drain 会互相阻塞。
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(())
     }
 
     async fn stop(&self, machine_id: &MachineId) -> Result<(), SandboxError> {
@@ -139,6 +169,19 @@ mod tests {
         });
         assert!(driver.start(request("m-1")).await.is_err());
         assert!(driver.start(request("m-1")).await.is_ok(), "第二个应当成功");
+    }
+
+    #[tokio::test]
+    async fn drain_is_recorded() {
+        let driver = MockDriver::new();
+        let id = MachineId::parse("m-1").expect("valid");
+        driver.drain(&id).await.expect("drain");
+        driver.drain(&id).await.expect("drain again");
+        assert_eq!(
+            driver.call_log(),
+            vec![Call::Drain(id.clone()), Call::Drain(id)],
+            "drain 幂等但每次都留痕"
+        );
     }
 
     #[tokio::test]

@@ -15,6 +15,9 @@ use mm_store::{ActiveMachine, NewMachine, Store, StoreError, WorkspaceSnapshot};
 /// 通往 Ready 有三步，因此至少要能容忍三次连续的冲突。
 const MAX_ATTEMPTS: usize = 6;
 
+/// `suspend` 等待 drain 的上限。超时即拒绝 suspend，不落终态。见 overview §3.2。
+const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, thiserror::Error)]
 pub enum LifecycleError {
     #[error("workspace {workspace} is busy in state {state}")]
@@ -26,6 +29,8 @@ pub enum LifecycleError {
     EpochExhausted { workspace: String },
     #[error("workspace {workspace} has no endpoint")]
     NoEndpoint { workspace: String },
+    #[error("workspace {workspace} did not finish draining in time")]
+    DrainTimeout { workspace: String },
     #[error("internal error: {0}")]
     Internal(String),
     #[error(transparent)]
@@ -59,6 +64,7 @@ pub struct Lifecycle {
     node_id: NodeId,
     lease_ttl_ms: u64,
     broker_endpoint: String,
+    drain_timeout: std::time::Duration,
 }
 
 impl Lifecycle {
@@ -75,7 +81,14 @@ impl Lifecycle {
             node_id,
             lease_ttl_ms,
             broker_endpoint: broker_endpoint.into(),
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
         }
+    }
+
+    /// 覆盖 drain 上限。测试用短值，生产用默认 60 秒。
+    pub fn with_drain_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
     }
 
     /// 保证 Workspace 有一台 Ready 的 Machine，并返回它的地址。
@@ -128,7 +141,7 @@ impl Lifecycle {
         };
 
         match active.state {
-            MachineState::Draining => self.finish_suspend(&active, now_ms).await,
+            MachineState::Draining => self.drain_and_stop(&active, now_ms).await,
             MachineState::Ready | MachineState::Mounted => {
                 let version = self
                     .transition(
@@ -138,7 +151,7 @@ impl Lifecycle {
                         now_ms,
                     )
                     .await?;
-                self.finish_suspend(&ActiveMachine { version, ..active }, now_ms)
+                self.drain_and_stop(&ActiveMachine { version, ..active }, now_ms)
                     .await
             }
             // 半启动的 Machine 也必须有出路，否则永远占着活跃槽位。
@@ -370,6 +383,26 @@ impl Lifecycle {
             .record_endpoint(&active.machine_id, endpoint.addr, now_ms)
             .await?;
         Ok(endpoint)
+    }
+
+    /// 等 drain 完成再停机。超时即失败，Machine 留在 `DRAINING` 等下一轮。
+    ///
+    /// 不能降级成"先停再传"：那会静默丢已 `fsync` 的数据。
+    async fn drain_and_stop(
+        &self,
+        active: &ActiveMachine,
+        now_ms: u64,
+    ) -> Result<(), LifecycleError> {
+        match tokio::time::timeout(self.drain_timeout, self.driver.drain(&active.machine_id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_elapsed) => {
+                return Err(LifecycleError::DrainTimeout {
+                    workspace: active.workspace_id.to_string(),
+                })
+            }
+        }
+        self.finish_suspend(active, now_ms).await
     }
 
     async fn finish_suspend(
