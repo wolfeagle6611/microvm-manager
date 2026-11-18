@@ -12,7 +12,7 @@ mm-core = { path = "../mm-core" }
 mm-sandbox = { path = "../mm-sandbox" }
 mm-store = { path = "../mm-store" }
 thiserror = "2"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "macros"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

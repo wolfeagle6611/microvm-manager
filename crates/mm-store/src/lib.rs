@@ -295,6 +295,10 @@ impl Store {
     /// 递增 Epoch 并创建一台 Pending Machine。两者在同一事务里。
     ///
     /// `expected_epoch` 是调用方读到的当前 Epoch。不匹配说明别人已经先动手，返回冲突。
+    ///
+    /// 条件里带「无活跃 Machine」：只有 Epoch 一个条件不够。先建的那台还活着时，
+    /// Epoch 已被顶高，第二个副本用新 Epoch 还能再加一次，插出第二台活 Machine。
+    /// 加上这个条件后，整段 CAS 由行锁串行化，双向不变式成立。
     pub async fn grant_lease(
         &self,
         workspace_id: &WorkspaceId,
@@ -304,9 +308,13 @@ impl Store {
         let mut tx = self.pool.begin().await?;
 
         let bumped = sqlx::query(
-            "update workspaces set state_epoch = state_epoch + 1
-             where id = $1 and state_epoch = $2
-             returning state_epoch",
+            "update workspaces w set state_epoch = w.state_epoch + 1
+             where w.id = $1 and w.state_epoch = $2
+               and not exists (
+                   select 1 from machines m
+                   where m.workspace_id = w.id and m.state not in ('stopped', 'failed')
+               )
+             returning w.state_epoch",
         )
         .bind(workspace_id.as_str())
         .bind(expected_epoch.get() as i64)

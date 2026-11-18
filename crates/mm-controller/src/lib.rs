@@ -97,9 +97,10 @@ impl Lifecycle {
                 }
                 Some(active) => {
                     last_state = active.state;
-                    match self.advance_to_ready(workspace_id, now_ms).await {
+                    match self.advance_to_ready(workspace_id, now_ms, false).await {
                         Ok(endpoint) => return Ok(endpoint),
-                        Err(LifecycleError::Store(StoreError::VersionConflict { .. })) => continue,
+                        Err(LifecycleError::Store(StoreError::VersionConflict { .. }))
+                        | Err(LifecycleError::Busy { .. }) => continue,
                         Err(error) => return Err(error),
                     }
                 }
@@ -174,7 +175,10 @@ impl Lifecycle {
                     report.skipped += 1;
                     continue;
                 }
-                _ => self.advance_to_ready(&machine.workspace_id, now_ms).await.map(|_| ()),
+                _ => self
+                    .advance_to_ready(&machine.workspace_id, now_ms, true)
+                    .await
+                    .map(|_| ()),
             };
 
             match outcome {
@@ -255,13 +259,18 @@ impl Lifecycle {
         }
     }
 
-    /// 唯一的"到达 Ready"路径。可从 Pending、Starting、Mounted 任一状态续跑。
+    /// 唯一的"到达 Ready"路径。
+    ///
+    /// `may_resume` 决定是否可以从半途接手：
+    /// - 请求路径传 `false`：只能从 `Pending` 起机。观察到他人在 `Starting` 时不得再起一台，
+    ///   否则两个副本会同时向驱动发起启动。
+    /// - sweeper 传 `true`：停滞窗口已过，原主人不可能还在推进，允许接手 `Starting` / `Mounted`。
     async fn advance_to_ready(
         &self,
         workspace_id: &WorkspaceId,
         now_ms: u64,
+        may_resume: bool,
     ) -> Result<MachineEndpoint, LifecycleError> {
-        let snapshot = self.store.workspace(workspace_id).await?;
         let mut active = self
             .store
             .active_machine(workspace_id)
@@ -270,41 +279,58 @@ impl Lifecycle {
                 workspace: workspace_id.to_string(),
             })?;
 
-        let endpoint = match active.state {
+        match active.state {
             MachineState::Pending => {
-                let version = self
+                active.version = self
                     .transition(&active.machine_id, active.version, MachineEvent::Begin, now_ms)
                     .await?;
-                active.version = version;
                 active.state = MachineState::Starting;
-                self.start(&active, &snapshot, now_ms).await?
+                let snapshot = self.store.workspace(workspace_id).await?;
+                let endpoint = self.start(&active, &snapshot, now_ms).await?;
+                self.finish_ready(&active, now_ms).await?;
+                Ok(endpoint)
             }
-            MachineState::Starting | MachineState::Mounted => {
-                self.start(&active, &snapshot, now_ms).await?
+            MachineState::Starting | MachineState::Mounted if may_resume => {
+                let snapshot = self.store.workspace(workspace_id).await?;
+                let endpoint = self.start(&active, &snapshot, now_ms).await?;
+                self.finish_ready(&active, now_ms).await?;
+                Ok(endpoint)
             }
-            MachineState::Ready => {
-                return active.addr.map(|addr| MachineEndpoint { addr }).ok_or_else(|| {
-                    LifecycleError::NoEndpoint {
-                        workspace: workspace_id.to_string(),
-                    }
-                });
+            MachineState::Mounted if active.addr.is_some() => {
+                let endpoint = MachineEndpoint {
+                    addr: active.addr.expect("checked above"),
+                };
+                self.finish_ready(&active, now_ms).await?;
+                Ok(endpoint)
             }
-            MachineState::Draining | MachineState::Stopped | MachineState::Failed => {
-                return Err(LifecycleError::Busy {
+            MachineState::Ready => active.addr.map(|addr| MachineEndpoint { addr }).ok_or_else(|| {
+                LifecycleError::NoEndpoint {
                     workspace: workspace_id.to_string(),
-                    state: active.state,
-                });
-            }
-        };
+                }
+            }),
+            MachineState::Starting | MachineState::Mounted | MachineState::Draining
+            | MachineState::Stopped | MachineState::Failed => Err(LifecycleError::Busy {
+                workspace: workspace_id.to_string(),
+                state: active.state,
+            }),
+        }
+    }
 
+    /// `Mounted`（必要时）与 `Ready` 的收尾。可重入：两步都是 CAS。
+    async fn finish_ready(
+        &self,
+        active: &ActiveMachine,
+        now_ms: u64,
+    ) -> Result<(), LifecycleError> {
+        let mut version = active.version;
         if active.state == MachineState::Starting {
-            active.version = self
-                .transition(&active.machine_id, active.version, MachineEvent::Mounted, now_ms)
+            version = self
+                .transition(&active.machine_id, version, MachineEvent::Mounted, now_ms)
                 .await?;
         }
-        self.transition(&active.machine_id, active.version, MachineEvent::Ready, now_ms)
+        self.transition(&active.machine_id, version, MachineEvent::Ready, now_ms)
             .await?;
-        Ok(endpoint)
+        Ok(())
     }
 
     /// 起机（幂等）并记录地址。失败时落终态，避免槽位被永久占住。

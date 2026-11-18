@@ -229,3 +229,45 @@ async fn illegal_transition_is_rejected_by_domain_rule() {
         .await
         .expect("version still valid");
 }
+
+#[tokio::test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+async fn grant_is_refused_while_a_machine_is_still_active() {
+    let store = store().await;
+    let ws = new_workspace(&store).await;
+
+    store
+        .grant_lease(
+            &ws,
+            Epoch::initial(),
+            NewMachine {
+                id: &machine(),
+                node_id: &node(),
+                worker_id: &worker(),
+                lease_expires_at_ms: u64::MAX / 2,
+            },
+        )
+        .await
+        .expect("first grant");
+
+    // 第二次用「当前」Epoch 授予。Epoch 对得上，但已有活着的 Machine。
+    let current = store.epoch_of(&ws).await.expect("epoch");
+    let second = store
+        .grant_lease(
+            &ws,
+            current,
+            NewMachine {
+                id: &machine(),
+                node_id: &node(),
+                worker_id: &worker(),
+                lease_expires_at_ms: u64::MAX / 2,
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(second, Err(StoreError::EpochConflict { .. })),
+        "有活跃 Machine 时不得再授予：{second:?}"
+    );
+    assert_eq!(store.epoch_of(&ws).await.expect("epoch"), current, "Epoch 不得被白白顶高");
+}
