@@ -11,6 +11,9 @@ workspace = true
 mm-core = { path = "../mm-core" }
 mm-sandbox = { path = "../mm-sandbox" }
 mm-store = { path = "../mm-store" }
+mm-proto = { path = "../mm-proto" }
+anyhow = "1"
+async-trait = "0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["time", "macros"] }
 

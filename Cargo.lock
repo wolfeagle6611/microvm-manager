@@ -963,7 +963,10 @@ dependencies = [
 name = "mm-controller"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "mm-core",
+ "mm-proto",
  "mm-sandbox",
  "mm-store",
  "thiserror",

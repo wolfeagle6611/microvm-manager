@@ -237,7 +237,7 @@ async fn open_lifecycle(config: &Config) -> Result<Lifecycle> {
     let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
     Ok(Lifecycle::new(
         open_store(config).await?,
-        driver,
+        Arc::new(mm_controller::node::SandboxNode::new(driver)),
         NodeId::parse(&config.node_id).context("node id")?,
         config.lease_ttl_ms,
         "vsock://3",

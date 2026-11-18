@@ -8,12 +8,18 @@
 use std::sync::Arc;
 
 use mm_core::{Epoch, MachineEvent, MachineId, MachineState, NodeId, WorkerId, WorkspaceId};
-use mm_sandbox::{MachineEndpoint, SandboxDriver, SandboxError, StartRequest};
+use mm_sandbox::MachineEndpoint;
 use mm_store::{ActiveMachine, NewMachine, Store, StoreError, WorkspaceSnapshot};
 
-/// 一次 `ensure_running` 最多重试几轮。每次冲突都意味着别人先推了一步，重读即可。
-/// 通往 Ready 有三步，因此至少要能容忍三次连续的冲突。
-const MAX_ATTEMPTS: usize = 6;
+pub mod node;
+
+use node::{NodeClient, NodeError, NodeStartRequest};
+
+/// 等一次 `ensure_running` 收敛的预算。overview §3.3：等待 READY 上限 5 秒。
+const DEFAULT_READY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 两次重试之间的间隔。冲突意味着别人在推进，让出 CPU 再看，不空转。
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// `suspend` 等待 drain 的上限。超时即拒绝 suspend，不落终态。见 overview §3.2。
 const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -36,7 +42,7 @@ pub enum LifecycleError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
-    Sandbox(#[from] SandboxError),
+    Sandbox(#[from] NodeError),
 }
 
 /// sweeper 一轮的结果。
@@ -60,28 +66,30 @@ impl SweepReport {
 
 pub struct Lifecycle {
     store: Store,
-    driver: Arc<dyn SandboxDriver>,
+    node: Arc<dyn NodeClient>,
     node_id: NodeId,
     lease_ttl_ms: u64,
     broker_endpoint: String,
     drain_timeout: std::time::Duration,
+    ready_budget: std::time::Duration,
 }
 
 impl Lifecycle {
     pub fn new(
         store: Store,
-        driver: Arc<dyn SandboxDriver>,
+        node: Arc<dyn NodeClient>,
         node_id: NodeId,
         lease_ttl_ms: u64,
         broker_endpoint: impl Into<String>,
     ) -> Self {
         Self {
             store,
-            driver,
+            node,
             node_id,
             lease_ttl_ms,
             broker_endpoint: broker_endpoint.into(),
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            ready_budget: DEFAULT_READY_BUDGET,
         }
     }
 
@@ -91,17 +99,26 @@ impl Lifecycle {
         self
     }
 
+    /// 覆盖等待 READY 的预算。
+    pub fn with_ready_budget(mut self, budget: std::time::Duration) -> Self {
+        self.ready_budget = budget;
+        self
+    }
+
     /// 保证 Workspace 有一台 Ready 的 Machine，并返回它的地址。
     ///
     /// 幂等：已有 Ready 的 Machine 直接返回；半途的 Machine 被继续推进。
     /// 并发调用可能都返回同一个地址，这是刻意的——单写者由 Lease 管，不由本函数管。
+    /// 收敛方式是在预算内重试：每次失败都表示别人先推了一步，重读即可，不是错误。
     pub async fn ensure_running(
         &self,
         workspace_id: &WorkspaceId,
         now_ms: u64,
     ) -> Result<MachineEndpoint, LifecycleError> {
+        let deadline = tokio::time::Instant::now() + self.ready_budget;
         let mut last_state = MachineState::Pending;
-        for _ in 0..MAX_ATTEMPTS {
+
+        loop {
             match self.store.active_machine(workspace_id).await? {
                 Some(active) if active.state == MachineState::Ready && active.addr.is_some() => {
                     return Ok(MachineEndpoint {
@@ -112,22 +129,26 @@ impl Lifecycle {
                     last_state = active.state;
                     match self.advance_to_ready(workspace_id, now_ms, false).await {
                         Ok(endpoint) => return Ok(endpoint),
+                        // 三种"别人先走了一步"：版本被换、状态被推进、对方已到 Ready。
                         Err(LifecycleError::Store(StoreError::VersionConflict { .. }))
-                        | Err(LifecycleError::Busy { .. }) => continue,
+                        | Err(LifecycleError::Store(StoreError::IllegalTransition(_)))
+                        | Err(LifecycleError::Busy { .. }) => {}
                         Err(error) => return Err(error),
                     }
                 }
                 None => {
-                    if self.acquire(workspace_id, now_ms).await?.is_some() {
-                        continue;
-                    }
+                    self.acquire(workspace_id, now_ms).await?;
                 }
             }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Err(LifecycleError::Busy {
+                    workspace: workspace_id.to_string(),
+                    state: last_state,
+                });
+            }
+            tokio::time::sleep(RETRY_PAUSE).await;
         }
-        Err(LifecycleError::Busy {
-            workspace: workspace_id.to_string(),
-            state: last_state,
-        })
     }
 
     /// 收回 Machine。没有活着的 Machine 时直接成功。
@@ -158,7 +179,7 @@ impl Lifecycle {
             MachineState::Pending | MachineState::Starting => {
                 self.transition(&active.machine_id, active.version, MachineEvent::Fail, now_ms)
                     .await?;
-                self.driver.stop(&active.machine_id).await?;
+                self.node.stop_machine(&active.machine_id).await?;
                 Ok(())
             }
             MachineState::Stopped | MachineState::Failed => Ok(()),
@@ -358,8 +379,8 @@ impl Lifecycle {
         }
 
         let endpoint = match self
-            .driver
-            .start(StartRequest {
+            .node
+            .start_machine(NodeStartRequest {
                 machine_id: active.machine_id.clone(),
                 workspace_id: active.workspace_id.clone(),
                 epoch: active.epoch,
@@ -374,7 +395,7 @@ impl Lifecycle {
                 let _ = self
                     .transition(&active.machine_id, active.version, MachineEvent::Fail, now_ms)
                     .await;
-                let _ = self.driver.stop(&active.machine_id).await;
+                let _ = self.node.stop_machine(&active.machine_id).await;
                 return Err(error.into());
             }
         };
@@ -393,7 +414,9 @@ impl Lifecycle {
         active: &ActiveMachine,
         now_ms: u64,
     ) -> Result<(), LifecycleError> {
-        match tokio::time::timeout(self.drain_timeout, self.driver.drain(&active.machine_id)).await {
+        let timeout_ms = u32::try_from(self.drain_timeout.as_millis()).unwrap_or(u32::MAX);
+        let drain = self.node.drain_machine(&active.machine_id, timeout_ms);
+        match tokio::time::timeout(self.drain_timeout, drain).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error.into()),
             Err(_elapsed) => {
@@ -410,7 +433,7 @@ impl Lifecycle {
         active: &ActiveMachine,
         now_ms: u64,
     ) -> Result<(), LifecycleError> {
-        self.driver.stop(&active.machine_id).await?;
+        self.node.stop_machine(&active.machine_id).await?;
         self.transition(
             &active.machine_id,
             active.version,

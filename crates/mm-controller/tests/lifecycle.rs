@@ -47,7 +47,7 @@ impl Fixture {
         let node = NodeId::parse(&unique("node")).expect("valid");
         let lifecycle = Lifecycle::new(
             Store::connect(&dsn()).await.expect("connect"),
-            driver.clone(),
+            Arc::new(mm_controller::node::SandboxNode::new(driver.clone())),
             node.clone(),
             60_000,
             "vsock://3",
@@ -76,12 +76,23 @@ impl Fixture {
     async fn lifecycle_with_drain_timeout(&self, timeout: std::time::Duration) -> Lifecycle {
         Lifecycle::new(
             Store::connect(&dsn()).await.expect("connect"),
-            self.driver.clone(),
+            Arc::new(mm_controller::node::SandboxNode::new(self.driver.clone())),
             self.node.clone(),
             60_000,
             "vsock://3",
         )
         .with_drain_timeout(timeout)
+    }
+
+    async fn lifecycle_with_ready_budget(&self, budget: std::time::Duration) -> Lifecycle {
+        Lifecycle::new(
+            Store::connect(&dsn()).await.expect("connect"),
+            Arc::new(mm_controller::node::SandboxNode::new(self.driver.clone())),
+            self.node.clone(),
+            60_000,
+            "vsock://3",
+        )
+        .with_ready_budget(budget)
     }
 
     async fn epoch(&self) -> u64 {
@@ -334,4 +345,61 @@ async fn sweeper_finishes_a_stuck_drain_after_timeout() {
         .await
         .expect("query")
         .is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs MM_TEST_DATABASE_URL"]
+async fn request_path_never_starts_a_machine_someone_else_is_starting() {
+    use mm_core::{Epoch, MachineEvent, MachineId};
+
+    let fixture = Fixture::new().await;
+
+    // 模拟另一个副本赢得 Begin 后崩溃：库里留下 Starting，没人推进。
+    let epoch = fixture.store.epoch_of(&fixture.workspace).await.expect("epoch");
+    let next = epoch.next().expect("room");
+    let machine_id =
+        MachineId::parse(&format!("{}-e{}", fixture.workspace, next.get())).expect("valid");
+    fixture
+        .store
+        .grant_lease(
+            &fixture.workspace,
+            epoch,
+            mm_store::NewMachine {
+                id: &machine_id,
+                node_id: &fixture.node,
+                worker_id: &mm_core::WorkerId::parse(machine_id.as_str()).expect("valid"),
+                lease_expires_at_ms: NOW_MS + 60_000,
+            },
+        )
+        .await
+        .expect("grant");
+    fixture
+        .store
+        .apply_transition(&machine_id, 1, MachineEvent::Begin, NOW_MS)
+        .await
+        .expect("begin");
+
+    let lifecycle = fixture
+        .lifecycle_with_ready_budget(std::time::Duration::from_millis(100))
+        .await;
+    let error = lifecycle
+        .ensure_running(&fixture.workspace, NOW_MS)
+        .await
+        .expect_err("必须报忙，不得抢着起机");
+
+    assert!(
+        matches!(
+            error,
+            mm_controller::LifecycleError::Busy {
+                state: mm_core::MachineState::Starting,
+                ..
+            }
+        ),
+        "意外的错误：{error:?}"
+    );
+    assert_eq!(fixture.driver.start_count(), 0, "启动权在原主人手里");
+    assert!(
+        Epoch::initial().get() < next.get(),
+        "测试自检：Epoch 已递增"
+    );
 }

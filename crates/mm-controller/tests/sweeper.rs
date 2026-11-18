@@ -47,7 +47,7 @@ impl Fixture {
         let node = NodeId::parse(&unique("n")).expect("valid");
         let lifecycle = Lifecycle::new(
             Store::connect(&dsn()).await.expect("connect"),
-            driver.clone(),
+            Arc::new(mm_controller::node::SandboxNode::new(driver.clone())),
             node.clone(),
             TTL_MS,
             "vsock://3",
