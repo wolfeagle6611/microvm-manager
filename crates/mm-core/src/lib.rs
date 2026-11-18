@@ -5,9 +5,11 @@
 pub mod ids;
 pub mod lease;
 pub mod machine;
+pub mod node;
 pub mod spec;
 
 pub use ids::{IdError, MachineId, NodeId, TenantId, WorkerId, WorkspaceId};
 pub use lease::{Epoch, Lease, LeaseError};
 pub use machine::{Machine, MachineEvent, MachineState, TransitionError};
+pub use node::NodeState;
 pub use spec::{SandboxClass, Spec, SpecError, TierError, DEFAULT_TIERS};

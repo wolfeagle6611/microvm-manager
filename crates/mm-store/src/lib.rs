@@ -5,8 +5,8 @@
 //! 2. 每次状态迁移与 Lease 授予都是条件写；旧版本、旧 Epoch 的写入影响 0 行。
 
 use mm_core::{
-    Epoch, MachineEvent, MachineId, MachineState, NodeId, SandboxClass, Spec, TenantId, WorkerId,
-    WorkspaceId,
+    Epoch, MachineEvent, MachineId, MachineState, NodeId, NodeState, SandboxClass, Spec, TenantId,
+    WorkerId, WorkspaceId,
 };
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::Row;
@@ -72,6 +72,25 @@ pub struct ActiveMachine {
     pub state: MachineState,
     pub version: u64,
     pub addr: Option<SocketAddr>,
+}
+
+/// 一台注册到控制面的 Node。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRecord {
+    pub node_id: NodeId,
+    pub addr: String,
+    pub state: NodeState,
+    pub heartbeat_at_ms: u64,
+    pub cpu_total: u32,
+    pub mem_mib_total: u32,
+}
+
+/// 某台 Node 上占着 active Machine 的 Workspace。失联时按它递增 Epoch。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineOnNode {
+    pub workspace_id: WorkspaceId,
+    pub machine_id: MachineId,
+    pub version: u64,
 }
 
 /// 久未推进的 Machine。sweeper 用它续跑。
@@ -219,6 +238,160 @@ impl Store {
             });
         }
         Ok(())
+    }
+
+    /// 注册或重新注册。幂等：同一 Node 重复注册只刷新地址与容量。
+    ///
+    /// 心跳已经断过的 Node 重新注册时回到 `Active`；它名下的 Machine 由对账清掉。
+    pub async fn register_node(
+        &self,
+        node_id: &NodeId,
+        addr: &str,
+        cpu_total: u32,
+        mem_mib_total: u32,
+        now_ms: u64,
+    ) -> Result<NodeState, StoreError> {
+        let row = sqlx::query(
+            "insert into nodes (id, addr, cpu_total, mem_mib_total, state, heartbeat_at_ms)
+             values ($1, $2, $3, $4, 'active', $5)
+             on conflict (id) do update set
+                 addr = excluded.addr,
+                 cpu_total = excluded.cpu_total,
+                 mem_mib_total = excluded.mem_mib_total,
+                 heartbeat_at_ms = excluded.heartbeat_at_ms,
+                 state = case when nodes.state = 'draining' then 'draining' else 'active' end
+             returning state",
+        )
+        .bind(node_id.as_str())
+        .bind(addr)
+        .bind(cpu_total as i32)
+        .bind(mem_mib_total as i32)
+        .bind(now_ms as i64)
+        .fetch_one(&self.pool)
+        .await?;
+
+        node_state(row.try_get("state")?)
+    }
+
+    /// 刷新心跳。未知 Node 返回 `None`。返回该 Node 是否应停止接新机。
+    pub async fn heartbeat(
+        &self,
+        node_id: &NodeId,
+        now_ms: u64,
+    ) -> Result<Option<bool>, StoreError> {
+        let row = sqlx::query(
+            "update nodes set heartbeat_at_ms = $2,
+                 state = case when nodes.state in ('suspect', 'dead') then 'active' else nodes.state end
+             where id = $1
+             returning state",
+        )
+        .bind(node_id.as_str())
+        .bind(now_ms as i64)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let state = node_state(row.try_get("state")?)?;
+        Ok(Some(state.refuses_new_machines()))
+    }
+
+    pub async fn set_node_state(
+        &self,
+        node_id: &NodeId,
+        expected: NodeState,
+        next: NodeState,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query("update nodes set state = $3 where id = $1 and state = $2")
+            .bind(node_id.as_str())
+            .bind(expected.as_str())
+            .bind(next.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// 心跳早于 `before_ms` 且仍为 `Active` 的 Node。
+    pub async fn stale_active_nodes(
+        &self,
+        before_ms: u64,
+    ) -> Result<Vec<NodeId>, StoreError> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "select id from nodes where state = 'active' and heartbeat_at_ms < $1",
+        )
+        .bind(before_ms as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|id| NodeId::parse(&id).map_err(|e| StoreError::Db(sqlx::Error::Protocol(e.to_string()))))
+            .collect()
+    }
+
+    /// 心跳早于 `before_ms` 且已为 `Suspect` 的 Node。
+    pub async fn stale_suspect_nodes(
+        &self,
+        before_ms: u64,
+    ) -> Result<Vec<NodeId>, StoreError> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "select id from nodes where state = 'suspect' and heartbeat_at_ms < $1",
+        )
+        .bind(before_ms as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|id| NodeId::parse(&id).map_err(|e| StoreError::Db(sqlx::Error::Protocol(e.to_string()))))
+            .collect()
+    }
+
+    /// 该 Node 上还活着的 Machine。
+    pub async fn machines_on_node(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Vec<MachineOnNode>, StoreError> {
+        let rows = sqlx::query(
+            "select id, workspace_id, version from machines
+             where node_id = $1 and state not in ('stopped', 'failed')",
+        )
+        .bind(node_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                let id: String = row.try_get("id")?;
+                let workspace: String = row.try_get("workspace_id")?;
+                Ok(MachineOnNode {
+                    machine_id: MachineId::parse(&id)
+                        .map_err(|e| StoreError::Db(sqlx::Error::Protocol(e.to_string())))?,
+                    workspace_id: WorkspaceId::parse(&workspace)
+                        .map_err(|e| StoreError::Db(sqlx::Error::Protocol(e.to_string())))?,
+                    version: u64::try_from(row.try_get::<i64, _>("version")?).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// 单独递增 Epoch，不建 Machine。用于 Node 失联后的写者隔离。
+    pub async fn advance_epoch(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected: Epoch,
+    ) -> Result<Epoch, StoreError> {
+        let row = sqlx::query(
+            "update workspaces set state_epoch = state_epoch + 1
+             where id = $1 and state_epoch = $2
+             returning state_epoch",
+        )
+        .bind(workspace_id.as_str())
+        .bind(expected.get() as i64)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::EpochConflict {
+            workspace: workspace_id.to_string(),
+            expected: expected.get(),
+        })?;
+        epoch_from_i64(row.try_get("state_epoch")?)
     }
 
     /// 久未推进且未落终态的 Machine。sweeper 的输入。
@@ -412,6 +585,11 @@ impl Store {
             version: expected_version + 1,
         })
     }
+}
+
+fn node_state(raw: String) -> Result<NodeState, StoreError> {
+    NodeState::parse(&raw)
+        .ok_or_else(|| StoreError::Db(sqlx::Error::Protocol(format!("bad node state {raw:?}"))))
 }
 
 fn epoch_from_i64(raw: i64) -> Result<Epoch, StoreError> {
