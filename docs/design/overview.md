@@ -515,6 +515,8 @@ crates/
 5. 非白名单 Class 返回 `ECLASS_NOT_ALLOWED`（403），且不消耗池内 Worker。
 6. Node 升级窗口内新旧版本混跑：新起 Machine 只落在新版本，握手不匹配得 `EPROTO_MISMATCH` 且 Machine 进 `FAILED`。
 
+未完成事项的完整清单、验收方式与执行顺序见 [`../plan/remaining-work.md`](../plan/remaining-work.md)。
+
 ## 11. 风险清单
 
 | 风险 | 影响 | 缓解 |
