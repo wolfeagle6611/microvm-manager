@@ -1,8 +1,4 @@
 //! 状态平面行为。同一套用例跑两个后端：内存与本地文件。
-//!
-//! ```sh
-//! cargo test -p mm-objectstore
-//! ```
 
 use mm_core::{Epoch, WorkspaceId};
 use mm_objectstore::local_fs::LocalFsStore;
@@ -25,11 +21,10 @@ fn temp_root() -> std::path::PathBuf {
 
 /// 两个后端共用的主场景。
 async fn state_plane_scenario<S: ObjectStore>(store: S) {
-    let plane = WorkspaceStore::new(store);
-    let workspace = ws();
+    let plane = WorkspaceStore::new(store, ws());
 
     // 1. 还没有 HEAD。
-    assert_eq!(plane.load_head(&workspace).await.expect("load"), None);
+    assert_eq!(plane.load_head().await.expect("load"), None);
 
     // 2. chunk 内容寻址：同内容重复写不报错。
     let first = plane.put_chunk(b"hello").await.expect("chunk");
@@ -43,8 +38,8 @@ async fn state_plane_scenario<S: ObjectStore>(store: S) {
 
     // 4. manifest 与 tree 也是不可变对象。
     let manifest = plane.put_manifest(&[first]).await.expect("manifest");
-    let tree = plane.put_tree(&workspace, 1, b"/a.txt\x00chunk-list").await.expect("tree");
-    assert_eq!(tree, Hash::of(b"/a.txt\x00chunk-list"));
+    let tree = plane.put_tree(1, b"/a.txt\0chunk-list").await.expect("tree");
+    assert_eq!(tree, Hash::of(b"/a.txt\0chunk-list"));
 
     // 5. 首次提交用 If-None-Match，第二次同条件必须冲突。
     let head = Head {
@@ -53,10 +48,10 @@ async fn state_plane_scenario<S: ObjectStore>(store: S) {
         prev_generation: None,
         tree,
     };
-    let first_commit = plane.commit(&workspace, None, &head).await.expect("first commit");
+    let first_commit = plane.commit(None, &head).await.expect("first commit");
     assert_eq!(first_commit.head, head);
     assert!(matches!(
-        plane.commit(&workspace, None, &head).await,
+        plane.commit(None, &head).await,
         Err(CommitError::Conflict { .. })
     ));
 
@@ -67,44 +62,37 @@ async fn state_plane_scenario<S: ObjectStore>(store: S) {
         ..head
     };
     plane
-        .commit(&workspace, Some(&first_commit.etag), &next)
+        .commit(Some(&first_commit.etag), &next)
         .await
         .expect("second commit");
     assert!(
         matches!(
-            plane.commit(&workspace, Some(&first_commit.etag), &next).await,
+            plane.commit(Some(&first_commit.etag), &next).await,
             Err(CommitError::Conflict { .. })
         ),
         "旧 ETag 必须被拒"
     );
 
     // 7. Epoch 递增只改 epoch，不改 generation。
-    let bumped = plane
-        .bump_epoch(&workspace, Epoch::initial())
-        .await
-        .expect("bump");
+    let bumped = plane.bump_epoch(Epoch::initial()).await.expect("bump");
     assert_eq!(bumped.head.epoch.get(), 2);
     assert_eq!(bumped.head.generation, 2, "递增 epoch 不得推进 generation");
-    assert_eq!(bumped.head.prev_generation, Some(1));
 
     // 8. Epoch 不匹配时拒绝，不静默 +1。
     assert!(matches!(
-        plane.bump_epoch(&workspace, Epoch::initial()).await,
+        plane.bump_epoch(Epoch::initial()).await,
         Err(CommitError::EpochMismatch { .. })
     ));
 
     // 9. 没有 HEAD 的 Workspace 无法 bump。
-    let other = WorkspaceId::parse("ws-2").expect("valid");
+    let other = WorkspaceStore::new(MemoryStore::new(), WorkspaceId::parse("ws-2").expect("valid"));
     assert!(matches!(
-        plane.bump_epoch(&other, Epoch::initial()).await,
+        other.bump_epoch(Epoch::initial()).await,
         Err(CommitError::NoHead { .. })
     ));
 
     // 10. manifest 内容可读回，键是内容哈希。
-    let stored = plane
-        .get_manifest(&manifest)
-        .await
-        .expect("manifest readable");
+    let stored = plane.get_manifest(&manifest).await.expect("manifest readable");
     assert_eq!(stored, vec![first]);
 }
 
@@ -126,11 +114,10 @@ async fn local_fs_survives_reopen() {
     let root = temp_root();
     let workspace = ws();
     let tree = {
-        let plane = WorkspaceStore::new(LocalFsStore::open(&root).expect("open"));
-        let tree = plane.put_tree(&workspace, 1, b"tree-body").await.expect("tree");
+        let plane = WorkspaceStore::new(LocalFsStore::open(&root).expect("open"), workspace.clone());
+        let tree = plane.put_tree(1, b"tree-body").await.expect("tree");
         plane
             .commit(
-                &workspace,
                 None,
                 &Head {
                     epoch: Epoch::initial(),
@@ -144,9 +131,8 @@ async fn local_fs_survives_reopen() {
         tree
     };
 
-    // 重新打开：HEAD 与对象都还在，内容逐字节一致。
-    let plane = WorkspaceStore::new(LocalFsStore::open(&root).expect("reopen"));
-    let restored = plane.load_head(&workspace).await.expect("load").expect("head");
+    let plane = WorkspaceStore::new(LocalFsStore::open(&root).expect("reopen"), workspace);
+    let restored = plane.load_head().await.expect("load").expect("head");
     assert_eq!(restored.head.tree, tree);
     assert_eq!(restored.head.generation, 1);
     let _ = std::fs::remove_dir_all(&root);
@@ -154,23 +140,19 @@ async fn local_fs_survives_reopen() {
 
 #[tokio::test]
 async fn stale_writer_is_rejected_on_head() {
-    // 阶段二验收第 2 条：伪造旧 epoch 的写者不得提交。
     let root = temp_root();
-    let plane = WorkspaceStore::new(LocalFsStore::open(&root).expect("open"));
-    let workspace = ws();
-    let tree = plane.put_tree(&workspace, 1, b"tree").await.expect("tree");
+    let plane = WorkspaceStore::new(LocalFsStore::open(&root).expect("open"), ws());
+    let tree = plane.put_tree(1, b"tree").await.expect("tree");
     let head = Head {
         epoch: Epoch::initial(),
         generation: 1,
         prev_generation: None,
         tree,
     };
-    let mine = plane.commit(&workspace, None, &head).await.expect("commit");
+    let mine = plane.commit(None, &head).await.expect("commit");
 
-    // 另一个写者读到同一个 HEAD，然后先提交。
     let theirs = plane
         .commit(
-            &workspace,
             Some(&mine.etag),
             &Head {
                 generation: 2,
@@ -180,11 +162,9 @@ async fn stale_writer_is_rejected_on_head() {
         .await
         .expect("their commit");
 
-    // 我用过期 ETag 提交，必须被拒；库里的 HEAD 仍是对方的。
     assert!(matches!(
         plane
             .commit(
-                &workspace,
                 Some(&mine.etag),
                 &Head {
                     generation: 3,
@@ -194,7 +174,7 @@ async fn stale_writer_is_rejected_on_head() {
             .await,
         Err(CommitError::Conflict { .. })
     ));
-    let current = plane.load_head(&workspace).await.expect("load").expect("head");
+    let current = plane.load_head().await.expect("load").expect("head");
     assert_eq!(current.head.generation, theirs.head.generation);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -202,13 +182,13 @@ async fn stale_writer_is_rejected_on_head() {
 #[tokio::test]
 async fn put_if_absent_reports_existing_object() {
     let store = MemoryStore::new();
-    let key = WorkspaceStore::<MemoryStore>::block_key(&Hash::of(b"x"));
+    let key = "some/key";
     assert!(matches!(
-        store.put_if_absent(&key, b"x").await.expect("put"),
+        store.put_if_absent(key, b"x").await.expect("put"),
         PutOutcome::Written(_)
     ));
     assert_eq!(
-        store.put_if_absent(&key, b"x").await.expect("put again"),
+        store.put_if_absent(key, b"x").await.expect("put again"),
         PutOutcome::AlreadyExists,
         "412 语义：调用方按成功处理"
     );

@@ -3,10 +3,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use mm_broker::{decode_tree, Broker, BrokerConfig, BrokerError, WriteOutcome};
+use mm_broker::{Broker, BrokerConfig, BrokerError, WriteOutcome};
 use mm_core::{Epoch, WorkspaceId};
 use mm_objectstore::memory::MemoryStore;
-use mm_objectstore::{ObjectStore, WorkspaceStore, CHUNK_MAX_BYTES};
+use mm_objectstore::{decode_tree, ObjectStore, WorkspaceStore, CHUNK_MAX_BYTES};
 
 fn workspace() -> WorkspaceId {
     WorkspaceId::parse("ws-broker").expect("valid")
@@ -18,23 +18,20 @@ fn clock_at(start: u64) -> (Arc<AtomicU64>, impl Fn() -> u64 + Send + Sync + 'st
     (now, move || handle.load(Ordering::Relaxed))
 }
 
-fn plane_pair() -> (MemoryStore, WorkspaceStore<MemoryStore>) {
+fn plane_pair(workspace: &WorkspaceId) -> (MemoryStore, WorkspaceStore<MemoryStore>) {
     let store = MemoryStore::new();
-    (
-        store.clone(),
-        WorkspaceStore::new(store),
-    )
+    (store.clone(), WorkspaceStore::new(store, workspace.clone()))
 }
 
 async fn open_broker(
     config: BrokerConfig,
 ) -> (MemoryStore, WorkspaceStore<MemoryStore>, Broker<MemoryStore>) {
-    let (store, plane) = plane_pair();
+    let (store, plane) = plane_pair(&config.workspace);
     let (_handle, read) = clock_at(1_000);
     let broker = Broker::open(plane, config, Epoch::initial(), read)
         .await
         .expect("open");
-    let plane = WorkspaceStore::new(store.clone());
+    let plane = WorkspaceStore::new(store.clone(), workspace());
     (store, plane, broker)
 }
 
@@ -42,12 +39,11 @@ async fn open_broker(
 async fn read_file(
     store: &MemoryStore,
     plane: &WorkspaceStore<MemoryStore>,
-    workspace: &WorkspaceId,
     path: &str,
 ) -> Vec<u8> {
-    let head = plane.load_head(workspace).await.expect("load").expect("head");
+    let head = plane.load_head().await.expect("load").expect("head");
     let tree = store
-        .get(&WorkspaceStore::<MemoryStore>::tree_key(workspace, head.head.generation))
+        .get(&plane.tree_key(head.head.generation))
         .await
         .expect("tree")
         .expect("tree body");
@@ -58,9 +54,7 @@ async fn read_file(
     let chunks = plane.get_manifest(&manifest).await.expect("manifest");
     let mut out = Vec::new();
     for chunk in chunks {
-        let stored = store
-            .get(&WorkspaceStore::<MemoryStore>::block_key(&chunk))
-            .await
+        let stored = store.get(&plane.block_key(&chunk)).await
             .expect("blk")
             .expect("blk body");
         out.extend_from_slice(&stored.body);
@@ -80,8 +74,8 @@ async fn fsync_publishes_one_generation_with_both_files() {
     assert_eq!((summary.generation, summary.paths, summary.bytes), (1, 2, 9));
     assert_eq!(broker.pending_bytes(), 0);
 
-    assert_eq!(read_file(&store, &plane, &workspace(), "/a.txt").await, b"alpha");
-    assert_eq!(read_file(&store, &plane, &workspace(), "/b.txt").await, b"beta");
+    assert_eq!(read_file(&store, &plane, "/a.txt").await, b"alpha");
+    assert_eq!(read_file(&store, &plane, "/b.txt").await, b"beta");
 }
 
 #[tokio::test]
@@ -95,7 +89,7 @@ async fn flush_and_close_do_not_commit() {
     assert_eq!(broker.generation(), 0, "flush/close 只是标记");
     assert_eq!(broker.pending_bytes(), 5);
     assert!(
-        plane.load_head(&workspace()).await.expect("load").is_none(),
+        plane.load_head().await.expect("load").is_none(),
         "不得因为 flush 产生 HEAD"
     );
 }
@@ -144,7 +138,7 @@ async fn ignore_path_never_enters_the_tree() {
     );
     assert_eq!(broker.pending_bytes(), 0, "Ignore Path 不占脏页");
     assert_eq!(broker.fsync().await.expect("fsync"), None, "没有东西可提交");
-    assert!(plane.load_head(&workspace()).await.expect("load").is_none());
+    assert!(plane.load_head().await.expect("load").is_none());
 }
 
 #[tokio::test]
@@ -175,10 +169,10 @@ async fn relative_and_escaping_paths_are_rejected() {
 
 #[tokio::test]
 async fn stale_epoch_fences_the_broker() {
-    let (store, plane) = plane_pair();
+    let (store, plane) = plane_pair(&workspace());
     let (_handle, read) = clock_at(1_000);
     let broker = Broker::open(
-        WorkspaceStore::new(store.clone()),
+        WorkspaceStore::new(store.clone(), workspace()),
         BrokerConfig::new(workspace()),
         Epoch::initial(),
         read,
@@ -191,10 +185,7 @@ async fn stale_epoch_fences_the_broker() {
     broker.fsync().await.expect("fsync").expect("commit");
 
     // 另一个 Lease 把 HEAD 的 epoch 顶到 2。
-    plane
-        .bump_epoch(&workspace(), Epoch::initial())
-        .await
-        .expect("bump");
+    plane.bump_epoch(Epoch::initial()).await.expect("bump");
 
     // 旧 epoch 的写者必须停写，而且停一次就不再接新写。
     broker.write("/b.txt", 0, b"beta").await.expect("write");
@@ -213,7 +204,13 @@ async fn background_loop_commits_after_the_interval() {
     config.commit_interval = std::time::Duration::from_millis(20);
     let (now, read) = clock_at(0);
     let store = MemoryStore::new();
-    let broker = Broker::open(WorkspaceStore::new(store), config, Epoch::initial(), read)
+    let workspace = config.workspace.clone();
+    let broker = Broker::open(
+        WorkspaceStore::new(store, workspace),
+        config,
+        Epoch::initial(),
+        read,
+    )
         .await
         .expect("open");
 
@@ -235,7 +232,7 @@ async fn large_file_is_chunked_and_reassembles() {
     broker.write("/big.bin", 0, &body).await.expect("write");
     broker.fsync().await.expect("fsync");
 
-    let restored = read_file(&store, &plane, &workspace(), "/big.bin").await;
+    let restored = read_file(&store, &plane, "/big.bin").await;
     assert_eq!(restored.len(), body.len());
     assert_eq!(restored, body);
 }

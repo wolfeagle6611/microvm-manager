@@ -1,12 +1,14 @@
 //! 对象存储的抽象与 Workspace 状态布局。
 //!
 //! 依据 overview §5.1：
-//! - `blk`、`manifests`、`tree` 不可变，键是内容哈希。
+//! - `blk`、`manifests`、`tree` 不可变，键是内容哈希，且全部带 `{wid}` 前缀。
 //! - 只有 `HEAD` 是提交点，写它是条件写（`If-Match`，首次为 `If-None-Match: *`）。
 //! - Epoch 递增也是一次 `HEAD` 条件写，只改 `epoch`，不改 `generation`。
+//! - GC 从 `HEAD` 出发做可达性分析，并保留 `prev_generation` 与一个宽限窗口。
 //!
 //! 因此数据面只有一个原子点。旧写者能在 `blk` 上写入的只能是相同内容，无法覆盖别人引用的字节。
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use async_trait::async_trait;
@@ -18,6 +20,9 @@ pub mod memory;
 
 /// 单个 chunk 的上限。§5.2。
 pub const CHUNK_MAX_BYTES: usize = 512 * 1024;
+
+/// GC 的宽限窗口默认值。比一次提交的最长耗时更长，避免删掉在途提交的对象。
+pub const DEFAULT_GC_GRACE_MS: u64 = 10 * 60 * 1000;
 
 /// 内容哈希。键就是它。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,6 +101,13 @@ pub struct Stored {
     pub etag: ETag,
 }
 
+/// 列举出来的对象。GC 需要 `modified_at_ms` 才能区分"在途提交"与"垃圾"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub key: String,
+    pub modified_at_ms: u64,
+}
+
 /// 条件写的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -125,8 +137,8 @@ pub trait ObjectStore: Send + Sync {
         etag: &ETag,
     ) -> Result<PutOutcome, StoreIoError>;
     async fn delete(&self, key: &str) -> Result<(), StoreIoError>;
-    /// 前缀列举，用于 GC。
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreIoError>;
+    /// 前缀列举，带修改时间，用于 GC。
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreIoError>;
 }
 
 /// `HEAD` 的内容。§5.1：`{epoch, generation, prev_generation, tree}`。
@@ -187,30 +199,44 @@ pub enum CommitError {
     Io(#[from] StoreIoError),
 }
 
-/// Workspace 状态平面的键布局与提交语义。
+/// GC 一轮的结果。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GcReport {
+    /// 被删掉的对象。
+    pub deleted: Vec<String>,
+    /// 保留的对象，包括被 `HEAD` 引用的与还在宽限窗口里的。
+    pub kept: usize,
+}
+
+/// 一个 Workspace 的状态平面。键全部带 `{wid}` 前缀，GC 因此可以按 Workspace 进行。
 pub struct WorkspaceStore<S> {
     store: S,
+    workspace: WorkspaceId,
 }
 
 impl<S: ObjectStore> WorkspaceStore<S> {
-    pub fn new(store: S) -> Self {
-        Self { store }
+    pub fn new(store: S, workspace: WorkspaceId) -> Self {
+        Self { store, workspace }
     }
 
-    pub fn head_key(workspace: &WorkspaceId) -> String {
-        format!("{workspace}/HEAD")
+    pub fn workspace(&self) -> &WorkspaceId {
+        &self.workspace
     }
 
-    pub fn tree_key(workspace: &WorkspaceId, generation: u64) -> String {
-        format!("{workspace}/tree/{generation}")
+    pub fn head_key(&self) -> String {
+        format!("{}/HEAD", self.workspace)
     }
 
-    pub fn manifest_key(hash: &Hash) -> String {
-        format!("manifests/{hash}")
+    pub fn tree_key(&self, generation: u64) -> String {
+        format!("{}/tree/{generation}", self.workspace)
     }
 
-    pub fn block_key(hash: &Hash) -> String {
-        format!("blk/{hash}")
+    pub fn manifest_key(&self, hash: &Hash) -> String {
+        format!("{}/manifests/{hash}", self.workspace)
+    }
+
+    pub fn block_key(&self, hash: &Hash) -> String {
+        format!("{}/blk/{hash}", self.workspace)
     }
 
     /// 存一个 chunk。内容寻址，重复写入是幂等的（412 视为成功）。
@@ -222,12 +248,8 @@ impl<S: ObjectStore> WorkspaceStore<S> {
             }));
         }
         let hash = Hash::of(body);
-        match self.store.put_if_absent(&Self::block_key(&hash), body).await? {
-            PutOutcome::Written(_) | PutOutcome::AlreadyExists => Ok(hash),
-            PutOutcome::Conflict => Err(CommitError::Io(StoreIoError::Io(
-                "put_if_absent returned conflict".to_owned(),
-            ))),
-        }
+        self.put_immutable(&self.block_key(&hash), body).await?;
+        Ok(hash)
     }
 
     /// 存一份有序 chunk 列表。键是列表的哈希。
@@ -237,41 +259,14 @@ impl<S: ObjectStore> WorkspaceStore<S> {
             body.extend_from_slice(chunk.as_bytes());
         }
         let hash = Hash::of(&body);
-        match self
-            .store
-            .put_if_absent(&Self::manifest_key(&hash), &body)
-            .await?
-        {
-            PutOutcome::Written(_) | PutOutcome::AlreadyExists => Ok(hash),
-            PutOutcome::Conflict => Err(CommitError::Io(StoreIoError::Io(
-                "put_if_absent returned conflict".to_owned(),
-            ))),
-        }
+        self.put_immutable(&self.manifest_key(&hash), &body).await?;
+        Ok(hash)
     }
 
-    pub async fn put_tree(
-        &self,
-        workspace: &WorkspaceId,
-        generation: u64,
-        body: &[u8],
-    ) -> Result<Hash, CommitError> {
-        match self
-            .store
-            .put_if_absent(&Self::tree_key(workspace, generation), body)
-            .await?
-        {
-            PutOutcome::Written(_) | PutOutcome::AlreadyExists => Ok(Hash::of(body)),
-            PutOutcome::Conflict => Err(CommitError::Io(StoreIoError::Io(
-                "put_if_absent returned conflict".to_owned(),
-            ))),
-        }
-    }
-
-    /// 读回一份 manifest 的 chunk 列表。
     pub async fn get_manifest(&self, hash: &Hash) -> Result<Vec<Hash>, CommitError> {
         let stored = self
             .store
-            .get(&Self::manifest_key(hash))
+            .get(&self.manifest_key(hash))
             .await?
             .ok_or_else(|| CommitError::Io(StoreIoError::Io(format!("manifest {hash} missing"))))?;
         if stored.body.len() % 32 != 0 {
@@ -287,16 +282,19 @@ impl<S: ObjectStore> WorkspaceStore<S> {
             .collect())
     }
 
-    pub async fn load_head(
-        &self,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<VersionedHead>, CommitError> {
-        let Some(stored) = self.store.get(&Self::head_key(workspace)).await? else {
+    pub async fn put_tree(&self, generation: u64, body: &[u8]) -> Result<Hash, CommitError> {
+        self.put_immutable(&self.tree_key(generation), body).await?;
+        Ok(Hash::of(body))
+    }
+
+    pub async fn load_head(&self) -> Result<Option<VersionedHead>, CommitError> {
+        let Some(stored) = self.store.get(&self.head_key()).await? else {
             return Ok(None);
         };
         let head = Head::decode(&stored.body).ok_or_else(|| {
             CommitError::Io(StoreIoError::Io(format!(
-                "HEAD for {workspace} is {} bytes, expected {HEAD_BYTES}",
+                "HEAD for {} is {} bytes, expected {HEAD_BYTES}",
+                self.workspace,
                 stored.body.len()
             )))
         })?;
@@ -311,42 +309,31 @@ impl<S: ObjectStore> WorkspaceStore<S> {
     /// 这是数据面唯一的原子点：并发提交只有一个赢，另一个拿到 `Conflict`。
     pub async fn commit(
         &self,
-        workspace: &WorkspaceId,
         expected: Option<&ETag>,
         head: &Head,
     ) -> Result<VersionedHead, CommitError> {
-        let key = Self::head_key(workspace);
+        let key = self.head_key();
         let body = head.encode();
         let outcome = match expected {
             None => self.store.put_if_absent(&key, &body).await?,
             Some(etag) => self.store.put_if_match(&key, &body, etag).await?,
         };
         match outcome {
-            PutOutcome::Written(etag) => Ok(VersionedHead {
-                head: *head,
-                etag,
-            }),
+            PutOutcome::Written(etag) => Ok(VersionedHead { head: *head, etag }),
             PutOutcome::AlreadyExists | PutOutcome::Conflict => Err(CommitError::Conflict {
-                workspace: workspace.to_string(),
+                workspace: self.workspace.to_string(),
             }),
         }
     }
 
     /// 只递增 `epoch`，不改 `generation`。建 Lease 时用。
-    pub async fn bump_epoch(
-        &self,
-        workspace: &WorkspaceId,
-        expected_epoch: Epoch,
-    ) -> Result<VersionedHead, CommitError> {
-        let current = self
-            .load_head(workspace)
-            .await?
-            .ok_or_else(|| CommitError::NoHead {
-                workspace: workspace.to_string(),
-            })?;
+    pub async fn bump_epoch(&self, expected_epoch: Epoch) -> Result<VersionedHead, CommitError> {
+        let current = self.load_head().await?.ok_or_else(|| CommitError::NoHead {
+            workspace: self.workspace.to_string(),
+        })?;
         if current.head.epoch != expected_epoch {
             return Err(CommitError::EpochMismatch {
-                workspace: workspace.to_string(),
+                workspace: self.workspace.to_string(),
                 expected: expected_epoch.get(),
             });
         }
@@ -356,7 +343,6 @@ impl<S: ObjectStore> WorkspaceStore<S> {
             .next()
             .ok_or_else(|| CommitError::Io(StoreIoError::Io("epoch exhausted".to_owned())))?;
         self.commit(
-            workspace,
             Some(&current.etag),
             &Head {
                 epoch: next,
@@ -365,6 +351,94 @@ impl<S: ObjectStore> WorkspaceStore<S> {
         )
         .await
     }
+
+    /// GC：删掉从 `HEAD` 与 `prev_generation` 出发不可达、且超出宽限窗口的对象。
+    ///
+    /// 宽限窗口不可省：在途提交已经写了 `blk` 与 `manifests`，但还没写 `HEAD`。
+    /// 没有窗口就会删掉别人正在提交的字节。§4.3。
+    pub async fn collect_garbage(
+        &self,
+        now_ms: u64,
+        grace_ms: u64,
+    ) -> Result<GcReport, CommitError> {
+        let reachable = self.reachable_keys().await?;
+        let prefix = format!("{}/", self.workspace);
+        let objects = self.store.list(&prefix).await?;
+        let cutoff = now_ms.saturating_sub(grace_ms);
+
+        let mut report = GcReport::default();
+        for object in objects {
+            let referenced = reachable.contains(&object.key);
+            let too_young = object.modified_at_ms >= cutoff;
+            if referenced || too_young {
+                report.kept += 1;
+                continue;
+            }
+            // HEAD 永远不删。
+            if object.key == self.head_key() {
+                report.kept += 1;
+                continue;
+            }
+            self.store.delete(&object.key).await?;
+            report.deleted.push(object.key);
+        }
+        Ok(report)
+    }
+
+    /// 从 `HEAD` 与 `prev_generation` 出发能到达的对象。
+    async fn reachable_keys(&self) -> Result<BTreeSet<String>, CommitError> {
+        let mut reachable = BTreeSet::new();
+        let Some(VersionedHead { head, .. }) = self.load_head().await? else {
+            return Ok(reachable);
+        };
+        reachable.insert(self.head_key());
+
+        for generation in std::iter::once(head.generation).chain(head.prev_generation) {
+            let key = self.tree_key(generation);
+            let Some(tree) = self.store.get(&key).await? else {
+                continue;
+            };
+            reachable.insert(key);
+            for manifest in decode_tree(&tree.body).values() {
+                let manifest_key = self.manifest_key(manifest);
+                reachable.insert(manifest_key.clone());
+                for chunk in self.get_manifest(manifest).await.unwrap_or_default() {
+                    reachable.insert(self.block_key(&chunk));
+                }
+            }
+        }
+        Ok(reachable)
+    }
+
+    async fn put_immutable(&self, key: &str, body: &[u8]) -> Result<(), CommitError> {
+        match self.store.put_if_absent(key, body).await? {
+            PutOutcome::Written(_) | PutOutcome::AlreadyExists => Ok(()),
+            PutOutcome::Conflict => Err(CommitError::Io(StoreIoError::Io(
+                "put_if_absent returned conflict".to_owned(),
+            ))),
+        }
+    }
+}
+
+/// 解析 `tree` 内容：每行 `路径\0manifest-hex`。用于对账、GC 与测试。
+pub fn decode_tree(body: &[u8]) -> std::collections::BTreeMap<String, Hash> {
+    let text = String::from_utf8_lossy(body);
+    text.lines()
+        .filter_map(|line| {
+            let (path, hex) = line.split_once('\0')?;
+            let raw = decode_hex(hex)?;
+            Some((path.to_owned(), Hash::from_slice(&raw)?))
+        })
+        .collect()
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len() / 2)
+        .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -379,8 +453,7 @@ mod tests {
             prev_generation: Some(41),
             tree: Hash::of(b"tree"),
         };
-        let decoded = Head::decode(&head.encode()).expect("decode");
-        assert_eq!(decoded, head);
+        assert_eq!(Head::decode(&head.encode()).expect("decode"), head);
     }
 
     #[test]
@@ -418,5 +491,20 @@ mod tests {
         );
         assert_eq!(Hash::from_slice(hash.as_bytes()), Some(hash));
         assert_eq!(Hash::from_slice(&[0u8; 31]), None);
+    }
+
+    #[test]
+    fn tree_round_trips() {
+        let hash = Hash::of(b"manifest");
+        let body = format!("/a.txt\0{}\n/b\0{}\n", hash.to_hex(), hash.to_hex());
+        let decoded = decode_tree(body.as_bytes());
+        assert_eq!(decoded.get("/a.txt"), Some(&hash));
+        assert_eq!(decoded.get("/b"), Some(&hash));
+        assert_eq!(decoded.len(), 2);
+    }
+
+    #[test]
+    fn garbage_tree_lines_are_skipped() {
+        assert!(decode_tree(b"no-nul-here\n/bad\0zzzz\n").is_empty());
     }
 }

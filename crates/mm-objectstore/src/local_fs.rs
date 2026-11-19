@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use crate::{ETag, Hash, ObjectStore, PutOutcome, StoreIoError, Stored};
+use crate::{ETag, Hash, ObjectInfo, ObjectStore, PutOutcome, StoreIoError, Stored};
 
 pub struct LocalFsStore {
     root: PathBuf,
@@ -103,10 +103,10 @@ impl ObjectStore for LocalFsStore {
         }
     }
 
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreIoError> {
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreIoError> {
         let mut out = Vec::new();
         collect(&self.root, &self.root, prefix, &mut out)?;
-        out.sort();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
 }
@@ -115,7 +115,7 @@ fn collect(
     root: &Path,
     dir: &Path,
     prefix: &str,
-    out: &mut Vec<String>,
+    out: &mut Vec<ObjectInfo>,
 ) -> Result<(), StoreIoError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -138,7 +138,16 @@ fn collect(
             continue;
         }
         if key.starts_with(prefix) {
-            out.push(key);
+            let modified_at_ms = fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            out.push(ObjectInfo {
+                key,
+                modified_at_ms,
+            });
         }
     }
     Ok(())

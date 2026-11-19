@@ -14,9 +14,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use mm_core::{Epoch, WorkspaceId};
-use mm_objectstore::{
-    CommitError, Hash, Head, ObjectStore, VersionedHead, WorkspaceStore, CHUNK_MAX_BYTES,
-};
+use mm_objectstore::{CommitError, Head, ObjectStore, VersionedHead, WorkspaceStore, CHUNK_MAX_BYTES};
 
 /// 每 Machine 的脏页上限。§5.2。
 pub const DEFAULT_MAX_PENDING_BYTES: usize = 256 * 1024 * 1024;
@@ -114,7 +112,7 @@ impl<S: ObjectStore> Broker<S> {
         epoch: Epoch,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Self, BrokerError> {
-        let existing = plane.load_head(&config.workspace).await?;
+        let existing = plane.load_head().await?;
         let (generation, head_etag, epoch_now) = match existing {
             Some(VersionedHead { head, etag }) => {
                 (head.generation, Some(etag.as_str().to_owned()), head.epoch)
@@ -211,7 +209,7 @@ impl<S: ObjectStore> Broker<S> {
         };
 
         // 提交前比对 epoch：权威在 Postgres，见证在 HEAD。
-        let current = self.plane.load_head(&self.config.workspace).await?;
+        let current = self.plane.load_head().await?;
         let (generation, generation_etag) = match &current {
             Some(existing) if existing.head.epoch != snapshot.epoch => {
                 self.fence();
@@ -240,7 +238,7 @@ impl<S: ObjectStore> Broker<S> {
 
         let tree = self
             .plane
-            .put_tree(&self.config.workspace, generation, tree_body.as_bytes())
+            .put_tree(generation, tree_body.as_bytes())
             .await?;
 
         let head = Head {
@@ -249,10 +247,7 @@ impl<S: ObjectStore> Broker<S> {
             prev_generation: (generation > 1).then(|| generation - 1),
             tree,
         };
-        let committed = match self
-            .plane
-            .commit(&self.config.workspace, generation_etag.as_ref(), &head)
-            .await
+        let committed = match self.plane.commit(generation_etag.as_ref(), &head).await
         {
             Ok(versioned) => versioned,
             // 别人先提交或 epoch 已被顶掉：停写，不重试。
@@ -399,44 +394,3 @@ struct Snapshot {
     files: BTreeMap<String, Vec<u8>>,
 }
 
-/// 解析 `tree` 内容：每行 `路径\0manifest-hex`。用于对账与测试。
-pub fn decode_tree(body: &[u8]) -> BTreeMap<String, Hash> {
-    let text = String::from_utf8_lossy(body);
-    text.lines()
-        .filter_map(|line| {
-            let (path, hex) = line.split_once('\0')?;
-            let raw = decode_hex(hex)?;
-            Some((path.to_owned(), Hash::from_slice(&raw)?))
-        })
-        .collect()
-}
-
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len() / 2)
-        .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok())
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tree_round_trips() {
-        let hash = Hash::of(b"manifest");
-        let body = format!("/a.txt\0{}\n/b\0{}\n", hash.to_hex(), hash.to_hex());
-        let decoded = decode_tree(body.as_bytes());
-        assert_eq!(decoded.get("/a.txt"), Some(&hash));
-        assert_eq!(decoded.get("/b"), Some(&hash));
-        assert_eq!(decoded.len(), 2);
-    }
-
-    #[test]
-    fn garbage_lines_are_skipped() {
-        let body = b"no-nul-here\n/bad\0zzzz\n";
-        assert!(decode_tree(body).is_empty());
-    }
-}

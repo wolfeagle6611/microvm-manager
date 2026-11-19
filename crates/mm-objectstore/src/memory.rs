@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use crate::{ETag, ObjectStore, PutOutcome, StoreIoError, Stored};
+use crate::{ETag, ObjectInfo, ObjectStore, PutOutcome, StoreIoError, Stored};
 
 #[derive(Default)]
 struct Inner {
     objects: BTreeMap<String, Stored>,
+    modified_at: BTreeMap<String, u64>,
     sequence: u64,
 }
 
@@ -17,6 +18,8 @@ struct Inner {
 #[derive(Default, Clone)]
 pub struct MemoryStore {
     inner: Arc<Mutex<Inner>>,
+    /// 写入时打的时间戳。测试可以拨动它，用来制造"在途提交"与"过期垃圾"。
+    now_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MemoryStore {
@@ -32,6 +35,23 @@ impl MemoryStore {
         inner.sequence += 1;
         ETag::new(format!("m{}", inner.sequence))
     }
+
+    fn stamp(&self) -> u64 {
+        let now = self.now_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if now > 0 {
+            return now;
+        }
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// 拨动时间戳。之后写入的对象都记这个时间。
+    pub fn set_now_ms(&self, now_ms: u64) {
+        self.now_ms
+            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[async_trait]
@@ -41,6 +61,7 @@ impl ObjectStore for MemoryStore {
     }
 
     async fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<PutOutcome, StoreIoError> {
+        let stamp = self.stamp();
         let mut inner = self.lock();
         if inner.objects.contains_key(key) {
             return Ok(PutOutcome::AlreadyExists);
@@ -53,6 +74,7 @@ impl ObjectStore for MemoryStore {
                 etag: etag.clone(),
             },
         );
+        inner.modified_at.insert(key.to_owned(), stamp);
         Ok(PutOutcome::Written(etag))
     }
 
@@ -62,6 +84,7 @@ impl ObjectStore for MemoryStore {
         body: &[u8],
         etag: &ETag,
     ) -> Result<PutOutcome, StoreIoError> {
+        let stamp = self.stamp();
         let mut inner = self.lock();
         match inner.objects.get(key) {
             Some(current) if &current.etag == etag => {}
@@ -75,21 +98,27 @@ impl ObjectStore for MemoryStore {
                 etag: next.clone(),
             },
         );
+        inner.modified_at.insert(key.to_owned(), stamp);
         Ok(PutOutcome::Written(next))
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreIoError> {
-        self.lock().objects.remove(key);
+        let mut inner = self.lock();
+        inner.objects.remove(key);
+        inner.modified_at.remove(key);
         Ok(())
     }
 
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreIoError> {
-        Ok(self
-            .lock()
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreIoError> {
+        let inner = self.lock();
+        Ok(inner
             .objects
             .keys()
             .filter(|key| key.starts_with(prefix))
-            .cloned()
+            .map(|key| ObjectInfo {
+                key: key.clone(),
+                modified_at_ms: inner.modified_at.get(key).copied().unwrap_or(0),
+            })
             .collect())
     }
 }
