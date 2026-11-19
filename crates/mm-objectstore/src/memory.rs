@@ -1,7 +1,7 @@
 //! 内存后端。测试与本地演示用，进程退出即丢。
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -13,9 +13,10 @@ struct Inner {
     sequence: u64,
 }
 
-#[derive(Default)]
+/// 克隆共享同一份数据，方便测试同时从 broker 与对象存储侧观察。
+#[derive(Default, Clone)]
 pub struct MemoryStore {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl MemoryStore {

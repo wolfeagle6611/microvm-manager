@@ -960,6 +960,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-broker"
+version = "0.1.0"
+dependencies = [
+ "mm-core",
+ "mm-objectstore",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "mm-controller"
 version = "0.1.0"
 dependencies = [
