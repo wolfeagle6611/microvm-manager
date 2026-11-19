@@ -12,6 +12,14 @@ fn workspace() -> WorkspaceId {
     WorkspaceId::parse("ws-broker").expect("valid")
 }
 
+fn machine() -> mm_core::MachineId {
+    mm_core::MachineId::parse("m-broker").expect("valid")
+}
+
+fn config() -> BrokerConfig {
+    BrokerConfig::new(workspace(), machine())
+}
+
 fn clock_at(start: u64) -> (Arc<AtomicU64>, impl Fn() -> u64 + Send + Sync + 'static) {
     let now = Arc::new(AtomicU64::new(start));
     let handle = now.clone();
@@ -64,7 +72,7 @@ async fn read_file(
 
 #[tokio::test]
 async fn fsync_publishes_one_generation_with_both_files() {
-    let (store, plane, broker) = open_broker(BrokerConfig::new(workspace())).await;
+    let (store, plane, broker) = open_broker(config()).await;
 
     broker.write("/a.txt", 0, b"alpha").await.expect("write a");
     broker.write("/b.txt", 0, b"beta").await.expect("write b");
@@ -80,7 +88,7 @@ async fn fsync_publishes_one_generation_with_both_files() {
 
 #[tokio::test]
 async fn flush_and_close_do_not_commit() {
-    let (_, plane, broker) = open_broker(BrokerConfig::new(workspace())).await;
+    let (_, plane, broker) = open_broker(config()).await;
 
     broker.write("/a.txt", 0, b"alpha").await.expect("write");
     broker.flush("/a.txt").expect("flush");
@@ -96,7 +104,7 @@ async fn flush_and_close_do_not_commit() {
 
 #[tokio::test]
 async fn threshold_write_commits_immediately() {
-    let mut config = BrokerConfig::new(workspace());
+    let mut config = config();
     config.commit_threshold_bytes = 8;
     let (_, _, broker) = open_broker(config).await;
 
@@ -111,7 +119,7 @@ async fn threshold_write_commits_immediately() {
 
 #[tokio::test]
 async fn pending_limit_is_enforced() {
-    let mut config = BrokerConfig::new(workspace());
+    let mut config = config();
     config.max_pending_bytes = 4;
     let (_, _, broker) = open_broker(config).await;
 
@@ -125,7 +133,7 @@ async fn pending_limit_is_enforced() {
 
 #[tokio::test]
 async fn ignore_path_never_enters_the_tree() {
-    let mut config = BrokerConfig::new(workspace());
+    let mut config = config();
     config.ignore_prefixes = vec!["/workspace/node_modules".to_owned()];
     let (_, plane, broker) = open_broker(config).await;
 
@@ -143,7 +151,7 @@ async fn ignore_path_never_enters_the_tree() {
 
 #[tokio::test]
 async fn system_directory_is_read_only() {
-    let (_, _, broker) = open_broker(BrokerConfig::new(workspace())).await;
+    let (_, _, broker) = open_broker(config()).await;
     let error = broker
         .write("/.mm/output/x.log", 0, b"x")
         .await
@@ -153,7 +161,7 @@ async fn system_directory_is_read_only() {
 
 #[tokio::test]
 async fn relative_and_escaping_paths_are_rejected() {
-    let (_, _, broker) = open_broker(BrokerConfig::new(workspace())).await;
+    let (_, _, broker) = open_broker(config()).await;
     assert!(matches!(
         broker.write("a.txt", 0, b"x").await.expect_err("relative"),
         BrokerError::RelativePath { .. }
@@ -173,7 +181,7 @@ async fn stale_epoch_fences_the_broker() {
     let (_handle, read) = clock_at(1_000);
     let broker = Broker::open(
         WorkspaceStore::new(store.clone(), workspace()),
-        BrokerConfig::new(workspace()),
+        config(),
         Epoch::initial(),
         read,
     )
@@ -200,7 +208,7 @@ async fn stale_epoch_fences_the_broker() {
 
 #[tokio::test]
 async fn background_loop_commits_after_the_interval() {
-    let mut config = BrokerConfig::new(workspace());
+    let mut config = config();
     config.commit_interval = std::time::Duration::from_millis(20);
     let (now, read) = clock_at(0);
     let store = MemoryStore::new();
@@ -226,7 +234,7 @@ async fn background_loop_commits_after_the_interval() {
 
 #[tokio::test]
 async fn large_file_is_chunked_and_reassembles() {
-    let (store, plane, broker) = open_broker(BrokerConfig::new(workspace())).await;
+    let (store, plane, broker) = open_broker(config()).await;
 
     let body = vec![7u8; CHUNK_MAX_BYTES + 1024];
     broker.write("/big.bin", 0, &body).await.expect("write");

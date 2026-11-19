@@ -299,6 +299,19 @@ Ignore Path 是平台声明的路径，内容留在 Machine 的 guest 磁盘上�
 
 上线条件是这条写进对外文档：**Ignore Path 下的文件不持久**。不写就等于让用户以为文件保存了。
 
+### 5.5 broker 的生命周期
+
+一个 broker 服务一台 Machine，与 `computerd` 通过一条 vsock 连接（§3.6 的 UDS 按 `<machine_id>` 分）。Workspace 的状态平面不随 broker 活在内存里：`HEAD`、`generation`、`blk`、`manifests`、`tree` 都在对象存储。见 ADR-0008。
+
+| 项 | 归属 |
+|---|---|
+| 每 Machine 脏页上限 256 MiB | broker 自己执行 |
+| 每 Node 脏页上限 8 GiB | 节点侧汇总执行（`DirtyBudget`）；准入新 Machine 前先申请额度 |
+| `fsync` 返回即已提交 | broker；它随 Machine 消失，因此没有"事后补传"的模糊态 |
+| 换 Node 后缓存变冷 | 由 `first_fault_seconds` 单独计量，不进 `activation_latency` |
+
+单写者不因为 broker 数量而变松：同一 Workspace 同时只有一个 Lease，也就只有一个 broker 能提交成功。
+
 ## 6. 容量与池
 
 ### 6.1 分池

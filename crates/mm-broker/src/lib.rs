@@ -13,8 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use mm_core::{Epoch, WorkspaceId};
+use mm_core::{Epoch, MachineId, WorkspaceId};
 use mm_objectstore::{CommitError, Head, ObjectStore, VersionedHead, WorkspaceStore, CHUNK_MAX_BYTES};
+
+pub mod budget;
 
 /// 每 Machine 的脏页上限。§5.2。
 pub const DEFAULT_MAX_PENDING_BYTES: usize = 256 * 1024 * 1024;
@@ -26,6 +28,8 @@ pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
     pub workspace: WorkspaceId,
+    /// 这台 broker 服务的 Machine。见 ADR-0008。
+    pub machine_id: MachineId,
     /// Ignore Path 前缀，例如 `/workspace/node_modules`。
     pub ignore_prefixes: Vec<String>,
     pub max_pending_bytes: usize,
@@ -34,9 +38,10 @@ pub struct BrokerConfig {
 }
 
 impl BrokerConfig {
-    pub fn new(workspace: WorkspaceId) -> Self {
+    pub fn new(workspace: WorkspaceId, machine_id: MachineId) -> Self {
         Self {
             workspace,
+            machine_id,
             ignore_prefixes: Vec::new(),
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             commit_threshold_bytes: DEFAULT_COMMIT_THRESHOLD_BYTES,
@@ -134,6 +139,11 @@ impl<S: ObjectStore> Broker<S> {
             }),
             clock: Box::new(clock),
         })
+    }
+
+    /// 这台 broker 服务的 Machine。一个 broker 只服务一台，见 ADR-0008。
+    pub fn machine_id(&self) -> &MachineId {
+        &self.config.machine_id
     }
 
     pub fn pending_bytes(&self) -> usize {
