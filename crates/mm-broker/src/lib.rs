@@ -9,12 +9,15 @@
 //! 已知边界：当前持有整份脏文件内容在内存里，超过 `max_pending_bytes` 即拒绝。
 //! 逐出并回读对象存储尚未实现，见 overview §11 的第一条风险。
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mm_core::{Epoch, MachineId, WorkspaceId};
-use mm_objectstore::{CommitError, Head, ObjectStore, VersionedHead, WorkspaceStore, CHUNK_MAX_BYTES};
+use mm_objectstore::{
+    decode_tree, encode_tree, CommitError, Hash, Head, ObjectStore, TreeEntry, VersionedHead,
+    WorkspaceStore, CHUNK_MAX_BYTES,
+};
 
 pub mod budget;
 
@@ -24,6 +27,8 @@ pub const DEFAULT_MAX_PENDING_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_COMMIT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 /// 后台刷盘间隔。§5.2。
 pub const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_secs(30);
+/// broker 的 chunk 读缓存上限。命中率决定 `first_fault_seconds`。
+pub const DEFAULT_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -35,6 +40,7 @@ pub struct BrokerConfig {
     pub max_pending_bytes: usize,
     pub commit_threshold_bytes: usize,
     pub commit_interval: Duration,
+    pub cache_bytes: usize,
 }
 
 impl BrokerConfig {
@@ -46,6 +52,7 @@ impl BrokerConfig {
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             commit_threshold_bytes: DEFAULT_COMMIT_THRESHOLD_BYTES,
             commit_interval: DEFAULT_COMMIT_INTERVAL,
+            cache_bytes: DEFAULT_CACHE_BYTES,
         }
     }
 }
@@ -79,6 +86,10 @@ pub enum BrokerError {
     PendingLimit { limit: usize },
     #[error("epoch {epoch} is stale")]
     EpochStale { epoch: u64 },
+    #[error("path {path:?} does not exist")]
+    NotFound { path: String },
+    #[error("path {path:?} is a directory")]
+    IsDirectory { path: String },
     #[error(transparent)]
     Store(#[from] CommitError),
 }
@@ -92,6 +103,41 @@ struct State {
     pending_bytes: usize,
     last_commit_ms: u64,
     fenced: bool,
+    /// 已提交代的目录树缓存。提交后置空。
+    view: Option<(u64, BTreeMap<String, TreeEntry>)>,
+    /// chunk 缓存。键是内容哈希，所以不可能串内容。
+    chunks: BTreeMap<Hash, Arc<Vec<u8>>>,
+    chunk_order: VecDeque<Hash>,
+    cache_bytes: usize,
+    cache_hits: u64,
+    cache_misses: u64,
+    fault_micros: u64,
+}
+
+/// 读缓存的统计，`first_fault_seconds` 与 `broker_cache_hit_ratio` 由它派生。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub fault_micros: u64,
+}
+
+impl CacheStats {
+    pub fn hit_ratio(self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            return 0.0;
+        }
+        self.hits as f64 / total as f64
+    }
+
+    /// 缺页的平均耗时，单位毫秒。
+    pub fn average_fault_ms(self) -> f64 {
+        if self.misses == 0 {
+            return 0.0;
+        }
+        self.fault_micros as f64 / self.misses as f64 / 1000.0
+    }
 }
 
 /// 一次刷盘的结果。
@@ -136,6 +182,13 @@ impl<S: ObjectStore> Broker<S> {
                 pending_bytes: 0,
                 last_commit_ms: 0,
                 fenced: epoch_now != epoch,
+                view: None,
+                chunks: BTreeMap::new(),
+                chunk_order: VecDeque::new(),
+                cache_bytes: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                fault_micros: 0,
             }),
             clock: Box::new(clock),
         })
@@ -156,6 +209,113 @@ impl<S: ObjectStore> Broker<S> {
 
     pub fn generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        let state = self.lock();
+        CacheStats {
+            hits: state.cache_hits,
+            misses: state.cache_misses,
+            fault_micros: state.fault_micros,
+        }
+    }
+
+    /// 文件元信息。走目录树缓存，不读 chunk。
+    pub async fn getattr(&self, path: &str) -> Result<FileAttr, BrokerError> {
+        self.check_path(path)?;
+        if let Some(body) = self.dirty_file(path) {
+            return Ok(FileAttr {
+                size: body.len() as u64,
+                is_dir: false,
+            });
+        }
+        let view = self.committed_view().await?;
+        if let Some(entry) = view.get(path) {
+            return Ok(FileAttr {
+                size: entry.size,
+                is_dir: false,
+            });
+        }
+        if self.is_directory(path, &view) {
+            return Ok(FileAttr {
+                size: 0,
+                is_dir: true,
+            });
+        }
+        Err(BrokerError::NotFound {
+            path: path.to_owned(),
+        })
+    }
+
+    /// 读一段。短读表示到了文件末尾。
+    pub async fn read(&self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>, BrokerError> {
+        self.check_path(path)?;
+        if let Some(body) = self.dirty_file(path) {
+            return Ok(slice(&body, offset, length));
+        }
+
+        let entry = self
+            .committed_view()
+            .await?
+            .get(path)
+            .copied()
+            .ok_or_else(|| BrokerError::NotFound {
+                path: path.to_owned(),
+            })?;
+        if offset >= entry.size {
+            return Ok(Vec::new());
+        }
+        let end = (offset + length as u64).min(entry.size);
+        let chunks = self.plane.get_manifest(&entry.manifest).await?;
+
+        let mut out = Vec::with_capacity((end - offset) as usize);
+        let mut cursor = offset;
+        while cursor < end {
+            let index = (cursor / CHUNK_MAX_BYTES as u64) as usize;
+            let Some(hash) = chunks.get(index) else {
+                return Err(BrokerError::Store(CommitError::Io(
+                    mm_objectstore::StoreIoError::Io(format!(
+                        "manifest {} has no chunk {index}",
+                        entry.manifest
+                    )),
+                )));
+            };
+            let chunk = self.fetch_chunk(hash).await?;
+            let chunk_start = index as u64 * CHUNK_MAX_BYTES as u64;
+            let from = (cursor - chunk_start) as usize;
+            let take = ((end - cursor) as usize).min(chunk.len().saturating_sub(from));
+            if take == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[from..from + take]);
+            cursor += take as u64;
+        }
+        Ok(out)
+    }
+
+    /// 列目录。`/` 是 Workspace 根。
+    pub async fn readdir(&self, path: &str) -> Result<Vec<String>, BrokerError> {
+        let mut names = BTreeSet::new();
+        let mut push = |full: &str| {
+            if let Some(name) = child_name(path, full) {
+                names.insert(name);
+            }
+        };
+
+        for full in self.lock().files.keys() {
+            push(full);
+        }
+        let view = self.committed_view().await?;
+        for full in view.keys() {
+            push(full);
+        }
+
+        if names.is_empty() && path != "/" {
+            return Err(BrokerError::NotFound {
+                path: path.to_owned(),
+            });
+        }
+        Ok(names.into_iter().collect())
     }
 
     /// 写一段数据。Ignore Path 直接返回 `Ignored`，不占脏页。
@@ -231,7 +391,7 @@ impl<S: ObjectStore> Broker<S> {
             None => (1, None),
         };
 
-        let mut tree_body = String::new();
+        let mut entries = BTreeMap::new();
         let mut bytes = 0usize;
         for (path, body) in &snapshot.files {
             bytes += body.len();
@@ -240,11 +400,15 @@ impl<S: ObjectStore> Broker<S> {
                 chunks.push(self.plane.put_chunk(chunk).await?);
             }
             let manifest = self.plane.put_manifest(&chunks).await?;
-            tree_body.push_str(path);
-            tree_body.push('\0');
-            tree_body.push_str(&manifest.to_hex());
-            tree_body.push('\n');
+            entries.insert(
+                path.clone(),
+                TreeEntry {
+                    manifest,
+                    size: body.len() as u64,
+                },
+            );
         }
+        let tree_body = encode_tree(&entries);
 
         let tree = self
             .plane
@@ -276,6 +440,7 @@ impl<S: ObjectStore> Broker<S> {
         state.dirty.clear();
         state.pending_bytes = 0;
         state.last_commit_ms = (self.clock)();
+        state.view = None;
         Ok(Committed {
             epoch: committed.head.epoch,
             generation: committed.head.generation,
@@ -319,6 +484,104 @@ impl<S: ObjectStore> Broker<S> {
             paths: committed.paths,
             bytes: committed.bytes,
         }))
+    }
+
+    fn dirty_file(&self, path: &str) -> Option<Vec<u8>> {
+        let state = self.lock();
+        state
+            .dirty
+            .contains(path)
+            .then(|| state.files.get(path).cloned())
+            .flatten()
+    }
+
+    /// 已提交代的目录树。按代缓存，提交后失效。
+    async fn committed_view(&self) -> Result<BTreeMap<String, TreeEntry>, BrokerError> {
+        let cached = {
+            let state = self.lock();
+            state.view.clone()
+        };
+        if let Some((_, view)) = cached {
+            return Ok(view);
+        }
+
+        let Some(head) = self.plane.load_head().await? else {
+            return Ok(BTreeMap::new());
+        };
+        let Some(tree) = self
+            .plane
+            .get(&self.plane.tree_key(head.head.generation))
+            .await?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let view = decode_tree(&tree.body);
+
+        let mut state = self.lock();
+        state.view = Some((head.head.generation, view.clone()));
+        Ok(view)
+    }
+
+    /// 取一个 chunk：先看缓存，未命中再回对象存储，并记账缺页耗时。
+    async fn fetch_chunk(&self, hash: &Hash) -> Result<Arc<Vec<u8>>, BrokerError> {
+        // 先把值取出来，再动锁：`if let Some(x) = self.lock()...` 会让守卫活到整个块尾，
+        // 块内再取同一把锁就是自死锁。
+        let cached = {
+            let state = self.lock();
+            state.chunks.get(hash).cloned()
+        };
+        if let Some(bytes) = cached {
+            self.lock().cache_hits += 1;
+            return Ok(bytes);
+        }
+
+        let started = std::time::Instant::now();
+        let stored = self
+            .plane
+            .get(&self.plane.block_key(hash))
+            .await?
+            .ok_or_else(|| {
+                BrokerError::Store(CommitError::Io(mm_objectstore::StoreIoError::Io(format!(
+                    "chunk {hash} missing from the object store"
+                ))))
+            })?;
+        let elapsed = started.elapsed().as_micros() as u64;
+        let bytes = Arc::new(stored.body);
+
+        let mut state = self.lock();
+        state.cache_misses += 1;
+        state.fault_micros += elapsed;
+        self.insert_chunk(&mut state, *hash, bytes.clone());
+        Ok(bytes)
+    }
+
+    /// 放进缓存，超出容量时按插入顺序淘汰。
+    fn insert_chunk(&self, state: &mut State, hash: Hash, bytes: Arc<Vec<u8>>) {
+        if state.chunks.contains_key(&hash) {
+            return;
+        }
+        state.cache_bytes += bytes.len();
+        state.chunks.insert(hash, bytes);
+        state.chunk_order.push_back(hash);
+
+        while state.cache_bytes > self.config.cache_bytes {
+            let Some(oldest) = state.chunk_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = state.chunks.remove(&oldest) {
+                state.cache_bytes -= removed.len();
+            }
+        }
+    }
+
+    fn is_directory(&self, path: &str, view: &BTreeMap<String, TreeEntry>) -> bool {
+        let prefix = if path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{path}/")
+        };
+        self.lock().files.keys().any(|full| full.starts_with(&prefix))
+            || view.keys().any(|full| full.starts_with(&prefix))
     }
 
     /// 记账，不触碰 IO。
@@ -397,6 +660,32 @@ impl<S: ObjectStore> Broker<S> {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("broker state lock")
     }
+}
+
+/// 文件元信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileAttr {
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+fn slice(body: &[u8], offset: u64, length: usize) -> Vec<u8> {
+    let start = offset as usize;
+    if start >= body.len() {
+        return Vec::new();
+    }
+    let end = (start + length).min(body.len());
+    body[start..end].to_vec()
+}
+
+/// `path` 相对 `dir` 的直接子项名。不在子树里返回 `None`。
+fn child_name(dir: &str, full: &str) -> Option<String> {
+    let rest = if dir == "/" {
+        full.strip_prefix('/')?
+    } else {
+        full.strip_prefix(&format!("{dir}/"))?
+    };
+    Some(rest.split('/').next()?.to_owned())
 }
 
 struct Snapshot {

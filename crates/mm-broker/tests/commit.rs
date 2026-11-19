@@ -58,7 +58,7 @@ async fn read_file(
     let manifest = decode_tree(&tree.body)
         .get(path)
         .unwrap_or_else(|| panic!("{path} 不在 tree 里"))
-        .to_owned();
+        .manifest;
     let chunks = plane.get_manifest(&manifest).await.expect("manifest");
     let mut out = Vec::new();
     for chunk in chunks {

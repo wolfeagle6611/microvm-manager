@@ -287,6 +287,16 @@ impl<S: ObjectStore> WorkspaceStore<S> {
         Ok(Hash::of(body))
     }
 
+    /// 直接读一个对象。挂载路径要用它取 tree 与 chunk。
+    pub async fn get(&self, key: &str) -> Result<Option<Stored>, CommitError> {
+        Ok(self.store.get(key).await?)
+    }
+
+    /// 列举本 Workspace 下的对象，供 GC 与对账使用。
+    pub async fn list(&self) -> Result<Vec<ObjectInfo>, CommitError> {
+        Ok(self.store.list(&format!("{}/", self.workspace)).await?)
+    }
+
     pub async fn load_head(&self) -> Result<Option<VersionedHead>, CommitError> {
         let Some(stored) = self.store.get(&self.head_key()).await? else {
             return Ok(None);
@@ -362,8 +372,7 @@ impl<S: ObjectStore> WorkspaceStore<S> {
         grace_ms: u64,
     ) -> Result<GcReport, CommitError> {
         let reachable = self.reachable_keys().await?;
-        let prefix = format!("{}/", self.workspace);
-        let objects = self.store.list(&prefix).await?;
+        let objects = self.list().await?;
         let cutoff = now_ms.saturating_sub(grace_ms);
 
         let mut report = GcReport::default();
@@ -399,7 +408,7 @@ impl<S: ObjectStore> WorkspaceStore<S> {
                 continue;
             };
             reachable.insert(key);
-            for manifest in decode_tree(&tree.body).values() {
+            for manifest in decode_tree(&tree.body).values().map(|entry| &entry.manifest) {
                 let manifest_key = self.manifest_key(manifest);
                 reachable.insert(manifest_key.clone());
                 for chunk in self.get_manifest(manifest).await.unwrap_or_default() {
@@ -420,16 +429,41 @@ impl<S: ObjectStore> WorkspaceStore<S> {
     }
 }
 
-/// 解析 `tree` 内容：每行 `路径\0manifest-hex`。用于对账、GC 与测试。
-pub fn decode_tree(body: &[u8]) -> std::collections::BTreeMap<String, Hash> {
+/// `tree` 的一行：一个路径指向一份 manifest，附带文件大小。
+///
+/// 大小必须进 tree：否则 `getattr` 要读完所有 chunk 才能回答文件多大。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub manifest: Hash,
+    pub size: u64,
+}
+
+/// 解析 `tree` 内容：每行 `路径\0manifest-hex\0大小`。用于挂载、GC 与对账。
+pub fn decode_tree(body: &[u8]) -> std::collections::BTreeMap<String, TreeEntry> {
     let text = String::from_utf8_lossy(body);
     text.lines()
         .filter_map(|line| {
-            let (path, hex) = line.split_once('\0')?;
-            let raw = decode_hex(hex)?;
-            Some((path.to_owned(), Hash::from_slice(&raw)?))
+            let mut fields = line.split('\0');
+            let path = fields.next()?;
+            let manifest = Hash::from_slice(&decode_hex(fields.next()?)?)?;
+            let size = fields.next()?.parse().ok()?;
+            Some((path.to_owned(), TreeEntry { manifest, size }))
         })
         .collect()
+}
+
+/// 生成 `tree` 内容。写入与解析放在一处，避免两侧格式漂移。
+pub fn encode_tree(entries: &std::collections::BTreeMap<String, TreeEntry>) -> String {
+    let mut out = String::new();
+    for (path, entry) in entries {
+        out.push_str(path);
+        out.push('\0');
+        out.push_str(&entry.manifest.to_hex());
+        out.push('\0');
+        out.push_str(&entry.size.to_string());
+        out.push('\n');
+    }
+    out
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
@@ -495,12 +529,31 @@ mod tests {
 
     #[test]
     fn tree_round_trips() {
-        let hash = Hash::of(b"manifest");
-        let body = format!("/a.txt\0{}\n/b\0{}\n", hash.to_hex(), hash.to_hex());
-        let decoded = decode_tree(body.as_bytes());
-        assert_eq!(decoded.get("/a.txt"), Some(&hash));
-        assert_eq!(decoded.get("/b"), Some(&hash));
-        assert_eq!(decoded.len(), 2);
+        let manifest = Hash::of(b"manifest");
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "/a.txt".to_owned(),
+            TreeEntry {
+                manifest,
+                size: 5,
+            },
+        );
+        entries.insert(
+            "/dir/b".to_owned(),
+            TreeEntry {
+                manifest,
+                size: 0,
+            },
+        );
+        let body = encode_tree(&entries);
+        assert_eq!(decode_tree(body.as_bytes()), entries);
+    }
+
+    #[test]
+    fn tree_without_size_is_rejected() {
+        let hash = Hash::of(b"m");
+        let body = format!("/a.txt\0{}", hash.to_hex());
+        assert!(decode_tree(body.as_bytes()).is_empty(), "缺大小视为坏行");
     }
 
     #[test]

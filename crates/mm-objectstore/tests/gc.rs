@@ -21,15 +21,19 @@ async fn commit_generation(
     files: &[(&str, &[u8])],
 ) -> Head {
     let previous = plane.load_head().await.expect("load");
-    let mut tree_body = String::new();
+    let mut entries = std::collections::BTreeMap::new();
     for (path, body) in files {
         let chunk = plane.put_chunk(body).await.expect("chunk");
         let manifest = plane.put_manifest(&[chunk]).await.expect("manifest");
-        tree_body.push_str(path);
-        tree_body.push('\0');
-        tree_body.push_str(&manifest.to_hex());
-        tree_body.push('\n');
+        entries.insert(
+            (*path).to_owned(),
+            mm_objectstore::TreeEntry {
+                manifest,
+                size: body.len() as u64,
+            },
+        );
     }
+    let tree_body = mm_objectstore::encode_tree(&entries);
     let tree = plane
         .put_tree(generation, tree_body.as_bytes())
         .await
