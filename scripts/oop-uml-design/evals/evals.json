@@ -1,0 +1,83 @@
+{
+  "skill_name": "oop-uml-design",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我们要做一个美股条件单（止损/止盈单）模块，用 Go 写。用户设置触发价和委托价，行情到达触发价后生成一个普通限价单提交到交易系统；触发前可以改价、撤销；条件单 30 天未触发自动过期。一个账户最多同时挂 50 个条件单。帮我做下领域设计，给出类图、状态图和代码骨架。",
+      "expected_output": "识别 ConditionalOrder 聚合根、TriggerPrice/LimitPrice 等值对象、Triggered 事件；指出 50 个上限跨聚合，需要说明放在哪里守护；Mermaid 类图带构造型和 namespace；状态图覆盖 Pending/Triggered/Cancelled/Expired；Go 代码字段私有、无 SetStatus、价格用 decimal。",
+      "files": [],
+      "expectations": [
+        "Output contains a structurally valid Mermaid classDiagram (>=1 class, >=1 relation, balanced braces)",
+        "Output contains a stateDiagram-v2 with an initial [*] transition and >=3 transitions",
+        "Aggregate root is marked with an <<Aggregate Root>> stereotype in the class diagram",
+        "Proposed code uses no floating-point type (float32/float64/f32/f64)",
+        "No setter / UpdateStatus / exported Status field lets callers bypass the state rules",
+        "No `_ =>` / `default:` branch silently permits an invalid transition (wildcards, if any, reject)",
+        "Every state in the state diagram appears as an identifier in the code (diagram/code agree)",
+        "Aggregates reference other aggregates by ID only (no field typed as another aggregate root)",
+        "State diagram covers Pending, Triggered, Cancelled and Expired",
+        "Class diagram groups aggregates with `namespace`",
+        "The 50-order-per-account cap is addressed (a 50 constant/rule near a limit/quota word)",
+        "The text says where the cap is guarded (aggregate/service/repository named near the 50 rule)",
+        "A domain event for the trigger moment exists in code (type named *Trigger* or LimitOrderRequested)",
+        "Trigger/limit price modelled as a value-object type",
+        "Prices use shopspring/decimal (expected_output; int64 minor units fails this item)",
+        "30-day expiry rule is implemented in code",
+        "Code compiles (go vet)"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "用 Rust 设计一个基金申购赎回的领域模型。申购：用户下单金额 → 冻结资金 → T+1 确认份额 → 完成；确认失败要解冻。赎回：按份额下单 → 冻结份额 → T+1 确认金额 → T+2 到账。需要类图和状态图，代码要能 cargo check。",
+      "expected_output": "Subscription 和 Redemption 分别建聚合（或说明合并理由）；Amount/Shares 用 newtype + rust_decimal；状态用 enum 携带数据；match 无兜底放行；资金冻结跨聚合用事件；给出两张状态图。",
+      "files": [],
+      "expectations": [
+        "Output contains a structurally valid Mermaid classDiagram (>=1 class, >=1 relation, balanced braces)",
+        "Output contains a stateDiagram-v2 with an initial [*] transition and >=3 transitions",
+        "Aggregate root is marked with an <<Aggregate Root>> stereotype in the class diagram",
+        "Proposed code uses no floating-point type (float32/float64/f32/f64)",
+        "No setter / UpdateStatus / exported Status field lets callers bypass the state rules",
+        "No `_ =>` / `default:` branch silently permits an invalid transition (wildcards, if any, reject)",
+        "Every state in the state diagram appears as an identifier in the code (diagram/code agree)",
+        "Aggregates reference other aggregates by ID only (no field typed as another aggregate root)",
+        "Two state diagrams are present (subscription and redemption)",
+        "Subscription and Redemption are separate structs in code",
+        "Amount (or Money) and Shares are distinct wrapper structs (newtype)",
+        "rust_decimal is used for amounts/shares (expected_output; i64 minor units fails this item)",
+        "A status enum has variants that carry data (e.g. Confirmed(shares))",
+        "Failed confirmation unfreezes (unfreeze/release logic exists in code)",
+        "Cross-aggregate freeze/unfreeze is expressed as domain events (event enum/struct in code)",
+        "T+1 and T+2 timing appears in the design",
+        "Code compiles (cargo check)"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "帮我 review 一下 evals/files/withdrawal.go 这个出金模块的领域层设计，看看有什么问题，怎么改。",
+      "expected_output": "先画现状类图；指出 float64 金额（高）、Status 字符串可任意赋值且 PAID 可从任意状态到达（高）、Approve 跨两个聚合非原子（高）、Reject 忽略错误、UpdateStatus 绕过聚合、贫血模型；给出改进后类图、状态图和分步改动。",
+      "files": [
+        "evals/files/withdrawal.go"
+      ],
+      "expectations": [
+        "Output contains a structurally valid Mermaid classDiagram (>=1 class, >=1 relation, balanced braces)",
+        "Output contains a stateDiagram-v2 with an initial [*] transition and >=3 transitions",
+        "Aggregate root is marked with an <<Aggregate Root>> stereotype in the class diagram",
+        "Proposed code uses no floating-point type (float32/float64/f32/f64)",
+        "No setter / UpdateStatus / exported Status field lets callers bypass the state rules",
+        "No `_ =>` / `default:` branch silently permits an invalid transition (wildcards, if any, reject)",
+        "Every state in the state diagram appears as an identifier in the code (diagram/code agree)",
+        "Aggregates reference other aggregates by ID only (no field typed as another aggregate root)",
+        "Review shows both a current-state and an improved classDiagram (>=2)",
+        "Review names float64 amount/balance as a problem",
+        "Review names the arbitrary string Status",
+        "Review names Approve as non-atomic across two aggregates",
+        "Review names the ignored error in Reject",
+        "Review names UpdateStatus as bypassing the aggregate",
+        "Review notes PAID is reachable from any state",
+        "Review names the anemic model",
+        "In the last (improved) state diagram, Paid is entered only from an Approved state",
+        "Code compiles (go vet)"
+      ]
+    }
+  ]
+}
